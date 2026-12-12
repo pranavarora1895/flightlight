@@ -1,5 +1,6 @@
 import { Hono } from "hono";
 import type { Context } from "hono";
+import { getSearchPause, isAdmin, setSearchPause } from "./admin";
 import { isValidIata, normalizeIata, searchAirports } from "./airports";
 import {
   clearSessionCookie,
@@ -24,7 +25,7 @@ import {
   todayUtc,
 } from "./constants";
 import { addDays, formatDateShort, isIsoDate, isValidPair, userTripDates, validateTripDateSettings } from "./dates";
-import { getCellHistory, getFareDetail, updateUserSettings } from "./db";
+import { getCellHistory, getFareDetail, getUserById, resumeUserAutoCheck, setUserActive, setUserAutoCheck, updateUserSettings } from "./db";
 import { EmailDeliveryError } from "./email";
 import { getQuotaStatus, quotaGuards, withSearchBudget } from "./quota";
 import { routeKeyFor } from "./routes";
@@ -133,13 +134,15 @@ authed.use("*", async (c, next) => {
 authed.get("/dashboard", async (c) => {
   const user = c.get("user");
   const view: GridView = c.req.query("view") === "best" && user.split_enabled === 1 ? "best" : "direct";
-  const [cells, lastRunAt, family, quota, runAvailableAt] = await Promise.all([
+  const [cells, lastRunAt, family, quota, runAvailableAt, searchPause] = await Promise.all([
     getUserCells(c.env, user),
     getUserLastCheckAt(c.env.PRICE_HISTORY, user.id),
     getFamilySchedule(c.env),
     getQuotaStatus(c.env),
     manualRunAvailableAt(c.env, user),
+    getSearchPause(c.env),
   ]);
+  const admin = isAdmin(c.env, user);
   return c.html(
     <DashboardPage
       user={user}
@@ -148,7 +151,9 @@ authed.get("/dashboard", async (c) => {
       quota={quota}
       lastRunAt={lastRunAt}
       nextCheckAt={nextCheckAt(user, lastRunAt)?.toISOString() ?? null}
-      family={family}
+      family={admin ? family : family.filter((r) => r.active)}
+      isAdmin={admin}
+      searchPause={searchPause}
       runAvailableAt={runAvailableAt}
       message={c.req.query("message")}
       error={c.req.query("error")}
@@ -302,7 +307,9 @@ authed.post("/cell/verify", async (c) => {
   let error: string | undefined;
   try {
     const quota = await getQuotaStatus(c.env, true);
-    if (!quotaGuards(quota).canVerify) {
+    if (await getSearchPause(c.env)) {
+      error = "Blocked: the family admin has paused all price searches.";
+    } else if (!quotaGuards(quota).canVerify) {
       error = `Blocked: no SerpApi searches left this month (${quota.used}/${quota.limit}).`;
     } else {
       // Exactly one search allowed, and never more than SerpApi says are left.
@@ -316,6 +323,51 @@ authed.post("/cell/verify", async (c) => {
   }
   return renderCell(c, user, q.dep, q.ret, "direct", error);
 });
+
+// ---------- admin ----------
+// Only ADMIN_EMAIL may use these; everyone else gets a 403.
+
+const admin = new Hono<AppEnv>();
+admin.use("*", async (c, next) => {
+  if (!isAdmin(c.env, c.get("user"))) return c.text("Forbidden", 403);
+  await next();
+});
+
+admin.post("/searches", async (c) => {
+  const form = await c.req.parseBody();
+  const pause = form.paused === "1";
+  await setSearchPause(c.env, pause, c.get("user").email);
+  return backTo(c, { message: pause ? "All price searches are paused." : "Price searches are back on." });
+});
+
+admin.post("/users/:id", async (c) => {
+  const me = c.get("user");
+  const target = await getUserById(c.env.DB, c.req.param("id"));
+  if (!target) return backTo(c, { error: "That account no longer exists." });
+  const action = String((await c.req.parseBody()).action ?? "");
+  const who = target.email;
+  switch (action) {
+    case "pause":
+      await setUserAutoCheck(c.env.DB, target.id, false);
+      return backTo(c, { message: `Paused automatic checks for ${who}.` });
+    case "resume":
+      if (!target.active) return backTo(c, { error: `Enable ${who} first.` });
+      if (todayUtc() >= target.depart_end) return backTo(c, { error: `${who}'s departure window has passed, so there is nothing to check until they pick new dates.` });
+      await resumeUserAutoCheck(c.env.DB, target.id, target.auto_check_until && target.auto_check_until >= todayUtc() ? target.auto_check_until : target.depart_end);
+      return backTo(c, { message: `Resumed automatic checks for ${who}.` });
+    case "disable":
+      if (target.id === me.id) return backTo(c, { error: "You can't disable your own admin account." });
+      await setUserActive(c.env.DB, target.id, false);
+      return backTo(c, { message: `Disabled ${who}. They are signed out and can't sign in or run searches.` });
+    case "enable":
+      await setUserActive(c.env.DB, target.id, true);
+      return backTo(c, { message: `Enabled ${who}.` });
+    default:
+      return backTo(c, { error: "Unknown admin action." });
+  }
+});
+
+authed.route("/admin", admin);
 
 // Type-ahead for the From and To fields; reads whichever field sent the request.
 authed.get("/airports/search", (c) => {

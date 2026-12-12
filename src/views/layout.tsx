@@ -44,6 +44,12 @@ button:disabled { opacity: .45; cursor: not-allowed; }
 .ap-main { display: flex; flex-direction: column; font-size: 14px; }
 .ap-sub { font-size: 12px; color: var(--muted); }
 .ap-empty { padding: 10px 12px; color: var(--muted); font-size: 13px; }
+button.mini { padding: 4px 10px; font-size: 11px; margin-right: 6px; background: transparent; color: var(--text); border: 1px solid var(--border); }
+button.mini:hover { border-color: var(--accent); color: var(--accent); }
+button.danger, button.mini.danger { color: #ffb4ab; border-color: #6b2a24; }
+button.danger:hover, button.mini.danger:hover { background: #3a1714; color: #ffd3cd; }
+tr.inactive td { opacity: .5; }
+.admin-card { border-left: 4px solid var(--h4); }
 .site-footer { text-align: center; padding: 24px 16px 32px; font-family: 'JetBrains Mono', monospace; font-size: 11px; letter-spacing: 1.5px; text-transform: uppercase; color: var(--muted); }
 .site-footer a { color: var(--muted); text-decoration: none; border-bottom: 1px solid var(--border); }
 .site-footer a:hover { color: var(--accent); border-color: var(--accent); }

@@ -9,6 +9,7 @@
   },
   "vars": {
     "FROM_EMAIL": "flights@pranavarora.dev",
+    "ADMIN_EMAIL": "thearanavarora@gmail.com",
     "APP_URL": "https://flightlight.pranavarora.dev"
   },
   "routes": [

@@ -95,6 +95,21 @@ export async function getActiveUsers(db: D1Database): Promise<User[]> {
   return result.results ?? [];
 }
 
+export async function getAllUsers(db: D1Database): Promise<User[]> {
+  const result = await db.prepare("SELECT * FROM users ORDER BY created_at ASC").all<User>();
+  return result.results ?? [];
+}
+
+export async function setUserActive(db: D1Database, userId: string, active: boolean): Promise<void> {
+  await db.prepare("UPDATE users SET active = ? WHERE id = ?").bind(active ? 1 : 0, userId).run();
+  if (!active) await db.prepare("DELETE FROM sessions WHERE user_id = ?").bind(userId).run();
+}
+
+/** Admin resume: needs a valid end date, so default it to the user's last departure day. */
+export async function resumeUserAutoCheck(db: D1Database, userId: string, until: string): Promise<void> {
+  await db.prepare("UPDATE users SET auto_check = 1, auto_check_until = ? WHERE id = ?").bind(until, userId).run();
+}
+
 export async function setUserAutoCheck(
   db: D1Database,
   userId: string,
@@ -208,7 +223,7 @@ export async function getUserBySessionToken(db: D1Database, token: string): Prom
     .bind(token)
     .first<User & { session_expires_at: string }>();
   if (!row) return null;
-  if (new Date(row.session_expires_at).getTime() < Date.now()) {
+  if (new Date(row.session_expires_at).getTime() < Date.now() || !row.active) {
     await deleteSession(db, token);
     return null;
   }

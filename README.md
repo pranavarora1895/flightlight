@@ -101,6 +101,14 @@ Stops are "each way", matching Google Flights filters: nonstop, up to 1, up to 2
 
 The app reads real usage from SerpApi's free `account.json` endpoint (falls back to a self-tracked counter). Remaining searches, minus a reserve of 10 for manual "Get live details" clicks, are spread across the automatic runs still expected this month. On the free plan (250/month) a single route checked every 3 days gets roughly 25 to 35 searches per run. With split tickets on, about 40% of the rows go to the split grid.
 
+### Admin
+
+`ADMIN_EMAIL` (in `wrangler.jsonc`) is the one account with admin controls on the dashboard:
+- **Pause all searches:** a master switch that stops every SerpApi search, manual and automatic, for everyone.
+- **Per person:** pause or resume someone's automatic checks, or disable an account. A disabled account is signed out, can't sign in, and doesn't run searches.
+
+Everyone else gets a 403 from `/admin/*` and only sees active family members in the schedule.
+
 ### Airports
 
 `src/data/airports.json` holds every airport with an IATA code and scheduled service, about 4,000 of them, from [OurAirports](https://ourairports.com/data/), which is public domain. It's bundled with the Worker, so searching costs nothing and needs no API. The From and To fields search it by city, airport name, code or country. To refresh it, run `python scripts/build-airports.py`.

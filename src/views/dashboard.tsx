@@ -25,6 +25,7 @@ import {
 } from "../dates";
 import { quotaGuards, type QuotaStatus } from "../quota";
 import { autoCheckEnded } from "../schedule";
+import type { SearchPause } from "../admin";
 import type { UserScheduleRow } from "../schedule";
 import type { FareDetail, GridCell, User } from "../types";
 import { Layout, LocalTime } from "./layout";
@@ -45,6 +46,8 @@ export interface DashboardProps {
   family: UserScheduleRow[];
   /** Set while the manual-check cooldown is running. */
   runAvailableAt: string | null;
+  isAdmin: boolean;
+  searchPause: SearchPause | null;
   message?: string;
   error?: string;
 }
@@ -299,20 +302,47 @@ function SettingsForm(props: { user: User }) {
   );
 }
 
-function FamilySchedule(props: { rows: UserScheduleRow[]; currentUserId: string }) {
+function scheduleStatus(r: UserScheduleRow) {
+  if (!r.active) return "Disabled";
+  if (r.autoCheck) return <LocalTime iso={r.nextCheckAt} fallback="Soon" />;
+  if (!r.canResume) return "Trip dates passed";
+  if (r.autoCheckOn) return "Ended";
+  return "Paused";
+}
+
+function AdminAction(props: { id: string; action: string; label: string; danger?: boolean; confirm?: string }) {
   return (
-    <details class="card">
-      <summary>Family schedule</summary>
+    <form method="post" action={`/admin/users/${props.id}`} style="display:inline" onsubmit={props.confirm ? `return confirm(${JSON.stringify(props.confirm)})` : undefined}>
+      <input type="hidden" name="action" value={props.action} />
+      <button type="submit" class={`mini${props.danger ? " danger" : ""}`}>{props.label}</button>
+    </form>
+  );
+}
+
+function FamilySchedule(props: { rows: UserScheduleRow[]; currentUserId: string; isAdmin: boolean }) {
+  return (
+    <details class="card" open={props.isAdmin}>
+      <summary>Family schedule{props.isAdmin ? " · admin" : ""}</summary>
       <table class="family" style="margin-top:10px">
         <thead>
-          <tr><th>Who</th><th>Route</th><th>Next automatic check</th></tr>
+          <tr><th>Who</th><th>Route</th><th>Next automatic check</th>{props.isAdmin && <th>Admin</th>}</tr>
         </thead>
         <tbody>
           {props.rows.map((r) => (
-            <tr>
+            <tr class={r.active ? "" : "inactive"}>
               <td>{r.userId === props.currentUserId ? "You" : r.email}</td>
               <td>{r.route}</td>
-              <td>{r.autoCheck ? <LocalTime iso={r.nextCheckAt} fallback="Soon" /> : "Paused"}</td>
+              <td>{scheduleStatus(r)}</td>
+              {props.isAdmin && (
+                <td class="admin-actions">
+                  {r.active && (r.autoCheck
+                    ? <AdminAction id={r.userId} action="pause" label="Pause" />
+                    : r.canResume && <AdminAction id={r.userId} action="resume" label="Resume" />)}
+                  {r.userId !== props.currentUserId && (r.active
+                    ? <AdminAction id={r.userId} action="disable" label="Disable" danger confirm={`Disable ${r.email}? They'll be signed out and can't run searches.`} />
+                    : <AdminAction id={r.userId} action="enable" label="Enable" />)}
+                </td>
+              )}
             </tr>
           ))}
         </tbody>
@@ -332,7 +362,7 @@ export function DashboardPage(props: DashboardProps) {
   const underCount = valid.filter((c) => c.price <= user.alert_below).length;
   const tripPast = isTripInPast(trip, today);
   const guards = quotaGuards(quota);
-  const checkBlocked = !guards.canRunCheck || tripPast || !!props.runAvailableAt;
+  const checkBlocked = !guards.canRunCheck || tripPast || !!props.runAvailableAt || !!props.searchPause;
   const autoEnded = autoCheckEnded(user, today);
 
   return (
@@ -367,6 +397,11 @@ export function DashboardPage(props: DashboardProps) {
         {guards.level === "low" && (
           <div class="flash block">
             <strong>Price checks blocked.</strong> Only {quota.left} SerpApi searches are left this month ({quota.used}/{quota.limit}). The last {QUOTA_RESERVE} are kept for live details, so checks are paused until the plan resets.
+          </div>
+        )}
+        {props.searchPause && (
+          <div class="flash block">
+            <strong>All price searches are paused by the family admin.</strong> Grids still show the last prices, but nothing new is checked until searches are turned back on.
           </div>
         )}
         {props.runAvailableAt && guards.canRunCheck && !tripPast && (
@@ -431,7 +466,21 @@ export function DashboardPage(props: DashboardProps) {
         </div>
 
         <SettingsForm user={user} />
-        <FamilySchedule rows={props.family} currentUserId={user.id} />
+        {props.isAdmin && (
+          <div class="card admin-card">
+            <div class="label">Admin · SerpApi master switch</div>
+            <p class="muted" style="margin:6px 0 12px">
+              {props.searchPause
+                ? <>All searches are paused (since <LocalTime iso={props.searchPause.at} />). Nobody's checks, manual or automatic, use SerpApi until you turn them back on.</>
+                : <>Searches are on. Pausing stops every price check for everyone, including automatic ones, without changing anyone's settings.</>}
+            </p>
+            <form method="post" action="/admin/searches" onsubmit={props.searchPause ? undefined : "return confirm('Pause all price searches for everyone?')"}>
+              <input type="hidden" name="paused" value={props.searchPause ? "0" : "1"} />
+              <button type="submit" class={props.searchPause ? "primary" : "secondary danger"}>{props.searchPause ? "Turn searches back on" : "Pause all searches"}</button>
+            </form>
+          </div>
+        )}
+        <FamilySchedule rows={props.family} currentUserId={user.id} isAdmin={props.isAdmin} />
       </div>
     </Layout>
   );

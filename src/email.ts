@@ -128,12 +128,14 @@ function escapeHtml(value: string): string {
 }
 
 // Email palette mirrors the dashboard (dark Nova theme, traffic-light prices).
+// Light palette: mail apps (Gmail especially) recolour dark emails unpredictably,
+// so emails stay light with dark text and keep the Nova yellow as the accent.
 const C = {
-  bg: "#0d1214",
-  surface: "#141b1e",
-  border: "#34444b",
-  text: "#dfecef",
-  muted: "#86a0a9",
+  bg: "#eef1f2",
+  surface: "#ffffff",
+  border: "#cfd8db",
+  text: "#15191c",
+  muted: "#3f4f56",
   accent: "#f2ee2a",
   ink: "#15191c",
   heat: ["#2fbf5b", "#9ad14b", "#f2c12e", "#f08a2c", "#e5483d"],
@@ -200,7 +202,7 @@ function fareRows(user: User, cells: GridCell[], min: number, max: number): stri
         <td style="${td}">${escapeHtml(fullDate(c.retDate))}${via}</td>
         <td style="${td}color:${C.muted};font-family:${MONO};font-size:12px;">${daysBetween(c.depDate, c.retDate)}d</td>
         <td style="${td}font-family:${DISPLAY};font-size:16px;font-weight:600;text-align:right;">${formatCad(c.price)}</td>
-        <td style="${td}text-align:right;"><a href="${escapeHtml(url)}" style="font-family:${MONO};font-size:11px;letter-spacing:1px;color:${C.accent};text-decoration:none;">BOOK&nbsp;&rarr;</a></td>
+        <td style="${td}text-align:right;"><a href="${escapeHtml(url)}" style="font-family:${MONO};font-size:11px;font-weight:700;letter-spacing:1px;color:${C.ink};background:${C.accent};padding:5px 8px;text-decoration:none;white-space:nowrap;">BOOK&nbsp;&rarr;</a></td>
       </tr>`;
     })
     .join("");
@@ -230,7 +232,7 @@ export function renderGridAlertEmail(
   const bestBook = googleFlightsSearchUrl(user.origin, user.destination, best.depDate, best.retDate);
 
   const html = `<!DOCTYPE html>
-<html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="color-scheme" content="dark"><link href="https://fonts.googleapis.com/css2?family=Chakra+Petch:wght@600;700&family=JetBrains+Mono:wght@400;700&display=swap" rel="stylesheet"><title>${escapeHtml(subject)}</title></head>
+<html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="color-scheme" content="light only"><meta name="supported-color-schemes" content="light"><link href="https://fonts.googleapis.com/css2?family=Chakra+Petch:wght@600;700&family=JetBrains+Mono:wght@400;700&display=swap" rel="stylesheet"><title>${escapeHtml(subject)}</title></head>
 <body style="margin:0;padding:0;background:${C.bg};">
 <div style="display:none;max-height:0;overflow:hidden;">${escapeHtml(reasonText)}.</div>
 <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background:${C.bg};"><tr><td align="center" style="padding:24px 12px;">
@@ -248,7 +250,7 @@ export function renderGridAlertEmail(
       <tr><td style="background:${C.accent};padding:18px 24px;">
         ${label("Best fare now", C.ink)}
         <div style="font-family:${DISPLAY};font-size:44px;font-weight:700;line-height:1.05;color:${C.ink};margin-top:4px;">${formatCad(best.price)}</div>
-        <div style="font-family:${SANS};font-size:14px;color:${C.ink};">${escapeHtml(fullDate(best.depDate))} to ${escapeHtml(fullDate(best.retDate))} · ${daysBetween(best.depDate, best.retDate)} days${best.legs ? ` · split via ${escapeHtml(best.legs.hub)}` : ""}</div>
+        <div style="font-family:${SANS};font-size:14px;color:${C.ink};">${escapeHtml(fullDate(best.depDate))} to ${escapeHtml(fullDate(best.retDate))} · ${daysBetween(best.depDate, best.retDate)} day${daysBetween(best.depDate, best.retDate) === 1 ? "" : "s"}${best.legs ? ` · split via ${escapeHtml(best.legs.hub)}` : ""}</div>
         ${drop}
         <div style="margin-top:14px;"><a href="${escapeHtml(bestBook)}" style="display:inline-block;background:${C.ink};color:${C.accent};font-family:${MONO};font-size:12px;letter-spacing:1.5px;text-decoration:none;padding:10px 16px;">OPEN IN GOOGLE FLIGHTS &rarr;</a></div>
       </td></tr>
@@ -297,7 +299,7 @@ export async function sendGridAlertEmail(
 export function renderMagicLinkEmail(verifyUrl: string): string {
   const url = escapeHtml(verifyUrl);
   return `<!DOCTYPE html>
-<html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="color-scheme" content="dark"><link href="https://fonts.googleapis.com/css2?family=Chakra+Petch:wght@600;700&family=JetBrains+Mono:wght@400;700&display=swap" rel="stylesheet"><title>Sign in to Flightlight</title></head>
+<html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="color-scheme" content="light only"><meta name="supported-color-schemes" content="light"><link href="https://fonts.googleapis.com/css2?family=Chakra+Petch:wght@600;700&family=JetBrains+Mono:wght@400;700&display=swap" rel="stylesheet"><title>Sign in to Flightlight</title></head>
 <body style="margin:0;padding:0;background:${C.bg};">
 <div style="display:none;max-height:0;overflow:hidden;">Your Flightlight sign-in link. It expires in 15 minutes.</div>
 <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background:${C.bg};"><tr><td align="center" style="padding:32px 12px;">

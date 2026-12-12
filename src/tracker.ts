@@ -19,6 +19,7 @@ import {
   savePricePoints,
 } from "./db";
 import { sendGridAlertEmail } from "./email";
+import { getSearchPause } from "./admin";
 import { getQuotaStatus, quotaGuards, SearchBudgetError, withSearchBudget } from "./quota";
 import { groupUsersByRoute, routeKeyFor } from "./routes";
 import { getUserLastCheckAt, isScheduled, isUserDue, setUserLastCheckAt } from "./schedule";
@@ -400,6 +401,12 @@ export async function runTracker(env: Env, options: RunOptions = {}): Promise<Ru
     usersChecked: 0,
     ...partial,
   });
+
+  const pause = await getSearchPause(env);
+  if (pause) {
+    log.push(`Searches paused by admin since ${pause.at}`);
+    return result({ skipped: true, skipReason: "Blocked: the family admin has paused all price searches." });
+  }
 
   const quota = await getQuotaStatus(env, true);
   log.push(`SerpApi: ${quota.used}/${quota.limit} used (${quota.source})`);

@@ -1,5 +1,5 @@
 import { CRON_HOUR_UTC, CRON_MINUTE_UTC, todayUtc } from "./constants";
-import { getActiveUsers } from "./db";
+import { getAllUsers } from "./db";
 import type { Env, User } from "./types";
 
 const LAST_CRON_SUMMARY_KEY = "tracker:lastCronSummary";
@@ -17,6 +17,12 @@ export interface UserScheduleRow {
   email: string;
   route: string;
   autoCheck: boolean;
+  /** auto_check is switched on (it may still have ended). */
+  autoCheckOn: boolean;
+  active: boolean;
+  /** Whether automatic checks could be resumed: departure window still ahead. */
+  canResume: boolean;
+  departEnd: string;
   checkIntervalDays: number;
   lastRunAt: string | null;
   nextCheckAt: string | null;
@@ -107,7 +113,7 @@ export async function getLastCronSummary(kv: KVNamespace): Promise<CronRunSummar
 }
 
 export async function getFamilySchedule(env: Env): Promise<UserScheduleRow[]> {
-  const users = await getActiveUsers(env.DB);
+  const users = await getAllUsers(env.DB);
   return Promise.all(
     users.map(async (user) => {
       const lastRunAt = await getUserLastCheckAt(env.PRICE_HISTORY, user.id);
@@ -115,7 +121,11 @@ export async function getFamilySchedule(env: Env): Promise<UserScheduleRow[]> {
         userId: user.id,
         email: user.email,
         route: `${user.origin} to ${user.destination}`,
-        autoCheck: isScheduled(user),
+        autoCheck: user.active === 1 && isScheduled(user),
+        autoCheckOn: user.auto_check === 1,
+        active: user.active === 1,
+        canResume: todayUtc() < user.depart_end,
+        departEnd: user.depart_end,
         checkIntervalDays: user.check_interval_days,
         lastRunAt,
         nextCheckAt: nextCheckAt(user, lastRunAt)?.toISOString() ?? null,

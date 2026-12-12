@@ -10,6 +10,8 @@ export interface Env {
   APP_URL: string;
   /** Optional: "resend" skips the Cloudflare send_email binding (useful in local dev). */
   EMAIL_PROVIDER?: string;
+  /** Account with admin controls (pause anyone, disable accounts, stop all searches). */
+  ADMIN_EMAIL?: string;
 }
 
 export interface User {

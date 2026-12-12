@@ -135,6 +135,9 @@ export async function loginWithInvite(
   let user: User;
 
   if (existing) {
+    if (!existing.active) {
+      return { ok: false, error: "This account has been disabled. Ask the family admin to turn it back on." };
+    }
     user = existing;
   } else {
     if (inviteCode.trim() !== env.INVITE_CODE) {
