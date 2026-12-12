@@ -1,23 +1,9 @@
-import { CRON_HOUR_UTC, CRON_MINUTE_UTC } from "./constants";
-import { getActiveUsers, userRoute } from "./db";
+import { CRON_HOUR_UTC, CRON_MINUTE_UTC, todayUtc } from "./constants";
+import { getActiveUsers } from "./db";
 import type { Env, User } from "./types";
 
-function userLastRunKey(userId: string): string {
-  return `tracker:lastRunAt:${userId}`;
-}
+const LAST_CRON_SUMMARY_KEY = "tracker:lastCronSummary";
 
-async function getUserLastCheckAt(
-  kv: KVNamespace,
-  userId: string,
-): Promise<string | null> {
-  const perUser = await kv.get(userLastRunKey(userId));
-  if (perUser) return perUser;
-  return kv.get("tracker:lastRunAt");
-}
-
-export const CRON_EXPRESSION = "0 14 * * *";
-export const LAST_CRON_AT_KEY = "tracker:lastCronAt";
-export const LAST_CRON_SUMMARY_KEY = "tracker:lastCronSummary";
 export interface CronRunSummary {
   skipped: boolean;
   skipReason?: string;
@@ -29,182 +15,111 @@ export interface CronRunSummary {
 export interface UserScheduleRow {
   userId: string;
   email: string;
-  origin: string;
-  destination: string;
+  route: string;
   autoCheck: boolean;
   checkIntervalDays: number;
   lastRunAt: string | null;
   nextCheckAt: string | null;
-  dueAtNextCron: boolean;
 }
 
-export interface GlobalScheduleStatus {
-  cronExpression: string;
-  cronLabel: string;
-  nextCronAt: string;
-  lastCronAt: string | null;
-  lastCronSummary: CronRunSummary | null;
-  activeUsers: number;
-  scheduledUsers: number;
-  dueAtNextCron: number;
-  users: UserScheduleRow[];
+function lastRunKey(userId: string): string {
+  return `tracker:lastRunAt:${userId}`;
 }
 
-export function nextCronUtc(from = new Date()): Date {
-  const next = new Date(
-    Date.UTC(
-      from.getUTCFullYear(),
-      from.getUTCMonth(),
-      from.getUTCDate(),
-      CRON_HOUR_UTC,
-      CRON_MINUTE_UTC,
-      0,
-      0,
-    ),
+export async function getUserLastCheckAt(kv: KVNamespace, userId: string): Promise<string | null> {
+  return kv.get(lastRunKey(userId));
+}
+
+export async function setUserLastCheckAt(kv: KVNamespace, userId: string, iso: string): Promise<void> {
+  await kv.put(lastRunKey(userId), iso);
+}
+
+function cronOnDay(day: Date): Date {
+  return new Date(
+    Date.UTC(day.getUTCFullYear(), day.getUTCMonth(), day.getUTCDate(), CRON_HOUR_UTC, CRON_MINUTE_UTC),
   );
-  if (next <= from) {
-    next.setUTCDate(next.getUTCDate() + 1);
-  }
-  return next;
 }
 
+/** First cron firing at or after `target`. */
 export function firstCronOnOrAfter(target: Date): Date {
-  const dayStart = new Date(
-    Date.UTC(
-      target.getUTCFullYear(),
-      target.getUTCMonth(),
-      target.getUTCDate(),
-      CRON_HOUR_UTC,
-      CRON_MINUTE_UTC,
-      0,
-      0,
-    ),
+  const sameDay = cronOnDay(target);
+  if (sameDay >= target) return sameDay;
+  sameDay.setUTCDate(sameDay.getUTCDate() + 1);
+  return sameDay;
+}
+
+function intervalMs(user: User): number {
+  return user.check_interval_days * 86_400_000;
+}
+
+/**
+ * Cron fires daily; a user is due when their interval has elapsed. A small grace
+ * window keeps a 3-day interval from slipping to 4 days because a run took minutes.
+ */
+export function isUserDue(user: User, lastRunAt: string | null, now = new Date()): boolean {
+  if (!lastRunAt) return true;
+  const graceMs = 60 * 60 * 1000;
+  return now.getTime() - new Date(lastRunAt).getTime() + graceMs >= intervalMs(user);
+}
+
+/**
+ * Automatic checks only run while switched on, before the user's end date,
+ * and while the departure window is still in the future.
+ */
+export function isScheduled(user: User, today = todayUtc()): boolean {
+  return (
+    user.auto_check === 1 &&
+    !!user.auto_check_until &&
+    today <= user.auto_check_until &&
+    today < user.depart_end
   );
-  if (dayStart >= target) return dayStart;
-  const next = new Date(dayStart);
-  next.setUTCDate(next.getUTCDate() + 1);
-  return next;
 }
 
-function userIntervalMs(user: User): number {
-  return user.check_interval_days * 24 * 60 * 60 * 1000;
+export function autoCheckEnded(user: User, today = todayUtc()): boolean {
+  return user.auto_check === 1 && !isScheduled(user, today);
 }
 
-function buildUserScheduleRow(
-  user: User,
-  lastRunAt: string | null,
-  nextCron: Date,
-): UserScheduleRow {
-  const route = userRoute(user);
-
-  if (!user.auto_check) {
-    return {
-      userId: user.id,
-      email: user.email,
-      origin: route.origin,
-      destination: route.destination,
-      autoCheck: false,
-      checkIntervalDays: user.check_interval_days,
-      lastRunAt,
-      nextCheckAt: null,
-      dueAtNextCron: false,
-    };
-  }
-
+/** The single source of truth for "next automatic check" shown in the UI. */
+export function nextCheckAt(user: User, lastRunAt: string | null, now = new Date()): Date | null {
+  if (!isScheduled(user, now.toISOString().slice(0, 10))) return null;
+  let next: Date;
   if (!lastRunAt) {
-    return {
-      userId: user.id,
-      email: user.email,
-      origin: route.origin,
-      destination: route.destination,
-      autoCheck: true,
-      checkIntervalDays: user.check_interval_days,
-      lastRunAt: null,
-      nextCheckAt: nextCron.toISOString(),
-      dueAtNextCron: true,
-    };
+    next = firstCronOnOrAfter(now);
+  } else {
+    const dueAt = new Date(new Date(lastRunAt).getTime() + intervalMs(user) - 60 * 60 * 1000);
+    next = firstCronOnOrAfter(dueAt > now ? dueAt : now);
   }
-
-  const dueFromLast = new Date(
-    new Date(lastRunAt).getTime() + userIntervalMs(user),
-  );
-  const dueAtNextCron = dueFromLast <= nextCron;
-  const nextCheckAt =
-    dueFromLast <= new Date()
-      ? nextCronUtc()
-      : firstCronOnOrAfter(dueFromLast);
-
-  return {
-    userId: user.id,
-    email: user.email,
-    origin: route.origin,
-    destination: route.destination,
-    autoCheck: true,
-    checkIntervalDays: user.check_interval_days,
-    lastRunAt,
-    nextCheckAt: nextCheckAt.toISOString(),
-    dueAtNextCron,
-  };
+  return next.toISOString().slice(0, 10) <= user.auto_check_until! ? next : null;
 }
 
 export async function recordCronInvocation(
   kv: KVNamespace,
   summary: Omit<CronRunSummary, "at">,
 ): Promise<void> {
-  const at = new Date().toISOString();
-  await kv.put(LAST_CRON_AT_KEY, at);
   await kv.put(
     LAST_CRON_SUMMARY_KEY,
-    JSON.stringify({ ...summary, at } satisfies CronRunSummary),
+    JSON.stringify({ ...summary, at: new Date().toISOString() } satisfies CronRunSummary),
   );
 }
 
-export async function getGlobalScheduleStatus(
-  env: Env,
-): Promise<GlobalScheduleStatus> {
+export async function getLastCronSummary(kv: KVNamespace): Promise<CronRunSummary | null> {
+  return kv.get<CronRunSummary>(LAST_CRON_SUMMARY_KEY, "json");
+}
+
+export async function getFamilySchedule(env: Env): Promise<UserScheduleRow[]> {
   const users = await getActiveUsers(env.DB);
-  const nextCron = nextCronUtc();
-
-  const lastCronAt = await env.PRICE_HISTORY.get(LAST_CRON_AT_KEY);
-  const summaryRaw = await env.PRICE_HISTORY.get(LAST_CRON_SUMMARY_KEY);
-  let lastCronSummary: CronRunSummary | null = null;
-  if (summaryRaw) {
-    try {
-      lastCronSummary = JSON.parse(summaryRaw) as CronRunSummary;
-    } catch {
-      lastCronSummary = null;
-    }
-  }
-
-  const rows: UserScheduleRow[] = [];
-  for (const user of users) {
-    const lastRunAt = await getUserLastCheckAt(env.PRICE_HISTORY, user.id);
-    rows.push(buildUserScheduleRow(user, lastRunAt, nextCron));
-  }
-
-  rows.sort((a, b) => {
-    if (a.dueAtNextCron !== b.dueAtNextCron) {
-      return a.dueAtNextCron ? -1 : 1;
-    }
-    if (!a.nextCheckAt && !b.nextCheckAt) return a.email.localeCompare(b.email);
-    if (!a.nextCheckAt) return 1;
-    if (!b.nextCheckAt) return -1;
-    return a.nextCheckAt.localeCompare(b.nextCheckAt);
-  });
-
-  const scheduledUsers = rows.filter((row) => row.autoCheck).length;
-  const dueAtNextCron = rows.filter(
-    (row) => row.autoCheck && row.dueAtNextCron,
-  ).length;
-  return {
-    cronExpression: CRON_EXPRESSION,
-    cronLabel: `Daily at ${String(CRON_HOUR_UTC).padStart(2, "0")}:${String(CRON_MINUTE_UTC).padStart(2, "0")} UTC`,
-    nextCronAt: nextCron.toISOString(),
-    lastCronAt,
-    lastCronSummary,
-    activeUsers: users.length,
-    scheduledUsers,
-    dueAtNextCron,
-    users: rows,
-  };
+  return Promise.all(
+    users.map(async (user) => {
+      const lastRunAt = await getUserLastCheckAt(env.PRICE_HISTORY, user.id);
+      return {
+        userId: user.id,
+        email: user.email,
+        route: `${user.origin} to ${user.destination}`,
+        autoCheck: isScheduled(user),
+        checkIntervalDays: user.check_interval_days,
+        lastRunAt,
+        nextCheckAt: nextCheckAt(user, lastRunAt)?.toISOString() ?? null,
+      };
+    }),
+  );
 }

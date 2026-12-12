@@ -1,78 +1,111 @@
-import { getSerpapiMonthlyLimit, parseSearchTier } from "./constants";
-import type { Env, SearchTier } from "./types";
+import { AsyncLocalStorage } from "node:async_hooks";
+import { MIN_GRID_ROWS, QUOTA_RESERVE, SERPAPI_FALLBACK_MONTHLY_LIMIT } from "./constants";
+import { fetchSerpapiAccount } from "./serpapi";
+import type { Env } from "./types";
 
 export interface QuotaStatus {
   used: number;
   limit: number;
+  left: number;
   exhausted: boolean;
-  month: string;
-  tier: SearchTier;
+  /** "serpapi" = SerpApi's own counter, "local" = self-tracked fallback */
+  source: "serpapi" | "local";
 }
 
-export function serpapiMonthKey(date = new Date()): string {
-  return date.toISOString().slice(0, 7);
+const CACHE_KEY = "serpapi:account";
+const CACHE_TTL_SECONDS = 300;
+
+function localUsageKey(date = new Date()): string {
+  return `serpapi:usage:${date.toISOString().slice(0, 7)}`;
 }
 
-function usageKey(month = serpapiMonthKey()): string {
-  return `serpapi:usage:${month}`;
+export async function incrementLocalUsage(kv: KVNamespace): Promise<void> {
+  const key = localUsageKey();
+  const current = Number.parseInt((await kv.get(key)) ?? "0", 10) || 0;
+  await kv.put(key, String(current + 1), { expirationTtl: 60 * 60 * 24 * 40 });
+  // Usage changed, so the cached account snapshot is stale.
+  await kv.delete(CACHE_KEY);
 }
 
-export async function getSerpapiUsage(
-  kv: KVNamespace,
-  month = serpapiMonthKey(),
-): Promise<number> {
-  const raw = await kv.get(usageKey(month));
-  if (!raw) return 0;
-  const parsed = Number.parseInt(raw, 10);
-  return Number.isFinite(parsed) ? parsed : 0;
-}
+export async function getQuotaStatus(env: Env, fresh = false): Promise<QuotaStatus> {
+  if (!fresh) {
+    const cached = await env.PRICE_HISTORY.get<QuotaStatus>(CACHE_KEY, "json");
+    if (cached) return cached;
+  }
 
-export async function incrementSerpapiUsage(
-  kv: KVNamespace,
-  count = 1,
-): Promise<number> {
-  const month = serpapiMonthKey();
-  const key = usageKey(month);
-  const current = await getSerpapiUsage(kv, month);
-  const next = current + count;
-  await kv.put(key, String(next), {
-    expirationTtl: 60 * 60 * 24 * 40,
+  const account = await fetchSerpapiAccount(env);
+  let status: QuotaStatus;
+  if (account) {
+    status = {
+      used: account.used,
+      limit: account.limit,
+      left: account.left,
+      exhausted: account.left <= 0,
+      source: "serpapi",
+    };
+  } else {
+    const used = Number.parseInt((await env.PRICE_HISTORY.get(localUsageKey())) ?? "0", 10) || 0;
+    const left = Math.max(0, SERPAPI_FALLBACK_MONTHLY_LIMIT - used);
+    status = {
+      used,
+      limit: SERPAPI_FALLBACK_MONTHLY_LIMIT,
+      left,
+      exhausted: left <= 0,
+      source: "local",
+    };
+  }
+  await env.PRICE_HISTORY.put(CACHE_KEY, JSON.stringify(status), {
+    expirationTtl: CACHE_TTL_SECONDS,
   });
-  return next;
+  return status;
 }
 
-export async function getQuotaStatus(env: Env): Promise<QuotaStatus> {
-  const tier = parseSearchTier(env.SEARCH_TIER);
-  const month = serpapiMonthKey();
-  const limit = getSerpapiMonthlyLimit(tier);
-  const used = await getSerpapiUsage(env.PRICE_HISTORY, month);
+// ---------- guardrails ----------
+
+export type QuotaLevel = "ok" | "low" | "exhausted";
+
+export interface QuotaGuards {
+  level: QuotaLevel;
+  /** Room for a full grid check while keeping the reserve for live details. */
+  canRunCheck: boolean;
+  /** At least one search left for a single "Get live details" click. */
+  canVerify: boolean;
+}
+
+export function quotaGuards(q: QuotaStatus): QuotaGuards {
+  const canRunCheck = q.left - QUOTA_RESERVE >= MIN_GRID_ROWS;
+  const canVerify = q.left > 0;
   return {
-    used,
-    limit,
-    exhausted: used >= limit,
-    month,
-    tier,
+    level: !canVerify ? "exhausted" : !canRunCheck ? "low" : "ok",
+    canRunCheck,
+    canVerify,
   };
 }
 
-export class SerpapiQuotaExhaustedError extends Error {
-  readonly used: number;
-  readonly limit: number;
-
-  constructor(used: number, limit: number) {
-    super(
-      `Serpapi search limit reached for this month (${used}/${limit}). Automatic and manual checks are paused until next month.`,
-    );
-    this.name = "SerpapiQuotaExhaustedError";
-    this.used = used;
-    this.limit = limit;
+export class SearchBudgetError extends Error {
+  constructor(message = "Search budget used up. Stopped before going over the SerpApi limit.") {
+    super(message);
+    this.name = "SearchBudgetError";
   }
 }
 
-export async function assertQuotaAvailable(env: Env): Promise<QuotaStatus> {
-  const quota = await getQuotaStatus(env);
-  if (quota.exhausted) {
-    throw new SerpapiQuotaExhaustedError(quota.used, quota.limit);
-  }
-  return quota;
+interface SearchBudget {
+  remaining: number;
+}
+
+const budgetStore = new AsyncLocalStorage<SearchBudget>();
+
+/**
+ * Every SerpApi search must run inside a budget. The budget is taken from the
+ * live SerpApi balance, so the app can never send more searches than are left.
+ */
+export function withSearchBudget<T>(limit: number, fn: () => Promise<T>): Promise<T> {
+  return budgetStore.run({ remaining: Math.max(0, Math.floor(limit)) }, fn);
+}
+
+export function consumeSearch(): void {
+  const budget = budgetStore.getStore();
+  if (!budget) throw new SearchBudgetError("SerpApi search attempted without a budget.");
+  if (budget.remaining <= 0) throw new SearchBudgetError();
+  budget.remaining -= 1;
 }
