@@ -1,17 +1,14 @@
-import { API_DELAY_MS, OPTIONS_PER_SEARCH, sleep } from "./constants";
-import {
-  assertQuotaAvailable,
-  incrementSerpapiUsage,
-  SerpapiQuotaExhaustedError,
-} from "./quota";
+import { API_DELAY_MS, MAX_STOPS_ANY, OPTIONS_PER_SEARCH, sleep } from "./constants";
+import { consumeSearch, incrementLocalUsage } from "./quota";
 import type {
+  CalendarPrice,
   Env,
   FlightSearchResult,
   SerpapiFlightOption,
   SerpapiResponse,
 } from "./types";
 
-const SERPAPI_BASE = "https://serpapi.com/search";
+const SERPAPI_BASE = "https://serpapi.com/search.json";
 
 export class SerpapiError extends Error {
   constructor(message: string) {
@@ -20,48 +17,109 @@ export class SerpapiError extends Error {
   }
 }
 
-export { SerpapiQuotaExhaustedError };
-
-interface SearchContext {
-  departureId: string;
-  arrivalId: string;
-  outboundDate: string;
-  returnDate?: string;
-  roundTrip: boolean;
+/** Google Flights stop filter: 0 any, 1 nonstop, 2 one stop or fewer, 3 two stops or fewer. */
+export function stopsParam(maxStops: number): string {
+  if (maxStops >= MAX_STOPS_ANY) return "0";
+  return String(Math.max(0, maxStops) + 1);
 }
 
-function buildFallbackFlightsUrl(ctx: SearchContext): string {
-  const q = ctx.roundTrip
-    ? `Flights from ${ctx.departureId} to ${ctx.arrivalId} on ${ctx.outboundDate} returning ${ctx.returnDate}`
-    : `Flights from ${ctx.departureId} to ${ctx.arrivalId} on ${ctx.outboundDate}`;
-  return `https://www.google.com/travel/flights/search?q=${encodeURIComponent(q)}&curr=CAD`;
-}
+async function serpapiGet(
+  env: Env,
+  params: Record<string, string>,
+  label: string,
+): Promise<SerpapiResponse> {
+  const url = new URL(SERPAPI_BASE);
+  for (const [key, value] of Object.entries(params)) url.searchParams.set(key, value);
+  url.searchParams.set("currency", "CAD");
+  url.searchParams.set("hl", "en");
+  url.searchParams.set("gl", "ca");
+  url.searchParams.set("api_key", env.SERPAPI_KEY);
 
-function extractBookingUrl(
-  data: SerpapiResponse,
-  ctx: SearchContext,
-): string {
-  const fromApi = data.search_metadata?.google_flights_url?.trim();
-  if (fromApi && fromApi.length > 0) {
-    return fromApi;
+  // Hard guardrail: throws before the request if this run has no searches left.
+  consumeSearch();
+  const started = Date.now();
+  const response = await fetch(url.toString());
+  if (!response.ok) {
+    const body = await response.text().catch(() => "");
+    throw new SerpapiError(`HTTP ${response.status} for ${label}${body ? `: ${body.slice(0, 200)}` : ""}`);
   }
-  return buildFallbackFlightsUrl(ctx);
+  const data = (await response.json()) as SerpapiResponse;
+  await incrementLocalUsage(env.PRICE_HISTORY);
+  console.log(`[serpapi] ${label} ${Date.now() - started}ms status=${data.search_metadata?.status}`);
+
+  if (data.search_metadata?.status === "Error" || data.error) {
+    // "No results" style errors still return a usable empty payload.
+    if (!data.error?.toLowerCase().includes("hasn't returned any results")) {
+      throw new SerpapiError(data.error ?? `SerpApi error for ${label}`);
+    }
+  }
+  await sleep(API_DELAY_MS);
+  return data;
+}
+
+/**
+ * Round-trip calendar row: one departure date, a price for every return date
+ * up to `returnEnd`. One search credit.
+ */
+export async function searchCalendarRow(
+  env: Env,
+  from: string,
+  to: string,
+  depDate: string,
+  returnEnd: string,
+  maxStops: number,
+): Promise<CalendarPrice[]> {
+  const data = await serpapiGet(
+    env,
+    {
+      engine: "google_flights_calendar",
+      departure_id: from,
+      arrival_id: to,
+      type: "1",
+      fixed_outbound_date: "true",
+      date_range_start: depDate,
+      date_range_end: returnEnd,
+      stops: stopsParam(maxStops),
+    },
+    `calendar RT ${from}->${to} dep=${depDate} ret<=${returnEnd}`,
+  );
+  return (data.prices ?? []).filter(
+    (p) => p.outbound_date === depDate && p.return_date && Number.isFinite(p.price),
+  );
+}
+
+/** One-way calendar: a price per departure date in the range. One search credit. */
+export async function searchOneWayCalendar(
+  env: Env,
+  from: string,
+  to: string,
+  start: string,
+  end: string,
+  maxStops: number,
+): Promise<Map<string, number>> {
+  const data = await serpapiGet(
+    env,
+    {
+      engine: "google_flights_calendar",
+      departure_id: from,
+      arrival_id: to,
+      type: "2",
+      date_range_start: start,
+      date_range_end: end,
+      stops: stopsParam(maxStops),
+    },
+    `calendar OW ${from}->${to} ${start}..${end}`,
+  );
+  const prices = new Map<string, number>();
+  for (const p of data.prices ?? []) {
+    if (Number.isFinite(p.price)) prices.set(p.outbound_date, p.price);
+  }
+  return prices;
 }
 
 export function countOptionStops(option: SerpapiFlightOption): number {
-  if (option.layovers && option.layovers.length > 0) {
-    return option.layovers.length;
-  }
-  const segments = option.flights?.length ?? 1;
-  return Math.max(0, segments - 1);
-}
-
-function maxStopsToSerpapiParam(maxStops: number): string {
-  if (maxStops <= 0) return "1";
-  if (maxStops === 1) return "2";
-  if (maxStops === 2) return "3";
-  // 3+ stops: API only filters to "2 or fewer" at best — fetch all and filter client-side
-  return "0";
+  if (option.layovers && option.layovers.length > 0) return option.layovers.length;
+  return Math.max(0, (option.flights?.length ?? 1) - 1);
 }
 
 export function extractOutboundPath(
@@ -69,192 +127,87 @@ export function extractOutboundPath(
   origin: string,
   destination: string,
 ): string[] {
-  const flights = option.flights ?? [];
-  if (flights.length === 0) return [origin, destination];
-
   const path: string[] = [];
-  for (const leg of flights) {
+  for (const leg of option.flights ?? []) {
     const dep = leg.departure_airport?.id?.toUpperCase();
     const arr = leg.arrival_airport?.id?.toUpperCase();
-    if (dep) {
-      if (path.length === 0 || path[path.length - 1] !== dep) path.push(dep);
-    }
+    if (dep && path[path.length - 1] !== dep) path.push(dep);
     if (arr) {
       path.push(arr);
       if (arr === destination.toUpperCase()) break;
     }
   }
-
-  if (path.length < 2) return [origin.toUpperCase(), destination.toUpperCase()];
-  return path;
+  return path.length >= 2 ? path : [origin.toUpperCase(), destination.toUpperCase()];
 }
 
-function optionToResult(
-  option: SerpapiFlightOption,
-  ctx: SearchContext,
-  bookingUrl: string,
-): FlightSearchResult {
-  return {
-    price: option.price!,
-    airline: pickAirlineFromOption(option),
-    bookingUrl,
-    stops: countOptionStops(option),
-    routePath: extractOutboundPath(option, ctx.departureId, ctx.arrivalId),
-    estimated: false,
-  };
-}
-
-function parseOptions(
-  data: SerpapiResponse,
-  ctx: SearchContext,
-  maxStops: number,
-  limit = OPTIONS_PER_SEARCH,
-): FlightSearchResult[] {
-  const bookingUrl = extractBookingUrl(data, ctx);
-  const results: FlightSearchResult[] = [];
-  const options = [...(data.best_flights ?? []), ...(data.other_flights ?? [])]
-    .filter((option) => option.price != null)
-    .sort((a, b) => (a.price ?? 0) - (b.price ?? 0));
-
-  for (const option of options) {
-    const stops = countOptionStops(option);
-    if (stops > maxStops) continue;
-    results.push(optionToResult(option, ctx, bookingUrl));
-    if (results.length >= limit) break;
-  }
-
-  if (results.length === 0 && data.price_insights?.lowest_price != null) {
-    results.push({
-      price: data.price_insights.lowest_price,
-      airline: pickAirline(data),
-      bookingUrl,
-      stops: 0,
-      routePath: [ctx.departureId.toUpperCase(), ctx.arrivalId.toUpperCase()],
-      estimated: true,
-    });
-  }
-
-  return results;
-}
-
-function pickAirline(data: SerpapiResponse): string {
-  const first = data.best_flights?.[0] ?? data.other_flights?.[0];
-  return first ? pickAirlineFromOption(first) : "Unknown";
-}
-
-function pickAirlineFromOption(option: {
-  flights?: { airline?: string }[];
-  airline?: string;
-}): string {
-  const legAirline = option.flights?.[0]?.airline;
-  if (legAirline) return legAirline;
-  if (option.airline) return option.airline;
-  return "Unknown";
-}
-
-async function serpapiFetchOptions(
+/**
+ * Full Google Flights round-trip search for one date pair. Price is the round-trip
+ * total; Google only returns the outbound legs here, so stops and path are outbound.
+ */
+export async function searchRoundTripDetails(
   env: Env,
-  params: Record<string, string>,
-  ctx: SearchContext,
-  label: string,
+  from: string,
+  to: string,
+  depDate: string,
+  retDate: string,
   maxStops: number,
 ): Promise<FlightSearchResult[]> {
-  const url = new URL(SERPAPI_BASE);
-  for (const [key, value] of Object.entries(params)) {
-    url.searchParams.set(key, value);
-  }
-  url.searchParams.set("engine", "google_flights");
-  url.searchParams.set("api_key", env.SERPAPI_KEY);
-  url.searchParams.set("currency", "CAD");
-  url.searchParams.set("adults", "1");
-  url.searchParams.set("stops", maxStopsToSerpapiParam(maxStops));
-  url.searchParams.set("sort_by", "2");
-  url.searchParams.set("hl", "en");
-
-  await assertQuotaAvailable(env);
-
-  const started = Date.now();
-  console.log(
-    `[serpapi] ${label} → ${url.pathname}?${url.searchParams.toString().replace(env.SERPAPI_KEY, "***")}`,
-  );
-
-  const response = await fetch(url.toString());
-  if (!response.ok) {
-    throw new SerpapiError(`HTTP ${response.status} for ${label}`);
-  }
-
-  const data = (await response.json()) as SerpapiResponse;
-  const durationMs = Date.now() - started;
-
-  if (data.search_metadata?.status === "Error") {
-    throw new SerpapiError(data.error ?? `Serpapi error for ${label}`);
-  }
-
-  await incrementSerpapiUsage(env.PRICE_HISTORY);
-
-  const parsed = parseOptions(data, ctx, maxStops);
-  const best = parsed[0];
-  console.log(
-    `[serpapi] ${label} done in ${durationMs}ms options=${parsed.length} best=${best?.price ?? "none"} stops=${best?.stops ?? "n/a"} airline=${best?.airline ?? "n/a"}`,
-  );
-
-  await sleep(API_DELAY_MS);
-  return parsed;
-}
-
-export async function searchRoundTripOptions(
-  env: Env,
-  departureId: string,
-  arrivalId: string,
-  outboundDate: string,
-  returnDate: string,
-  maxStops: number,
-): Promise<FlightSearchResult[]> {
-  const ctx: SearchContext = {
-    departureId,
-    arrivalId,
-    outboundDate,
-    returnDate,
-    roundTrip: true,
-  };
-  return serpapiFetchOptions(
+  const data = await serpapiGet(
     env,
     {
-      departure_id: departureId,
-      arrival_id: arrivalId,
-      outbound_date: outboundDate,
-      return_date: returnDate,
+      engine: "google_flights",
+      departure_id: from,
+      arrival_id: to,
+      outbound_date: depDate,
+      return_date: retDate,
       type: "1",
+      adults: "1",
+      sort_by: "2",
+      stops: stopsParam(maxStops),
     },
-    ctx,
-    `RT ${departureId}→${arrivalId} ${outboundDate}/${returnDate}`,
-    maxStops,
+    `RT ${from}->${to} ${depDate}/${retDate}`,
   );
+
+  const bookingUrl = data.search_metadata?.google_flights_url?.trim() ?? "";
+  // Stop filtering is done by Google; never fall back to price_insights, which ignores it.
+  return [...(data.best_flights ?? []), ...(data.other_flights ?? [])]
+    .filter((o) => o.price != null)
+    .sort((a, b) => (a.price ?? 0) - (b.price ?? 0))
+    .slice(0, OPTIONS_PER_SEARCH)
+    .map((o) => ({
+      price: o.price!,
+      airline: o.flights?.[0]?.airline ?? o.airline ?? "Unknown",
+      bookingUrl,
+      stops: countOptionStops(o),
+      routePath: extractOutboundPath(o, from, to),
+    }));
 }
 
-export async function searchOneWayOptions(
-  env: Env,
-  departureId: string,
-  arrivalId: string,
-  outboundDate: string,
-  maxStops: number,
-): Promise<FlightSearchResult[]> {
-  const ctx: SearchContext = {
-    departureId,
-    arrivalId,
-    outboundDate,
-    roundTrip: false,
-  };
-  return serpapiFetchOptions(
-    env,
-    {
-      departure_id: departureId,
-      arrival_id: arrivalId,
-      outbound_date: outboundDate,
-      type: "2",
-    },
-    ctx,
-    `OW ${departureId}→${arrivalId} ${outboundDate}`,
-    maxStops,
-  );
+export interface SerpapiAccount {
+  used: number;
+  limit: number;
+  left: number;
+}
+
+/** SerpApi's own usage counter. This endpoint is free and does not use a search. */
+export async function fetchSerpapiAccount(env: Env): Promise<SerpapiAccount | null> {
+  try {
+    const response = await fetch(
+      `https://serpapi.com/account.json?api_key=${encodeURIComponent(env.SERPAPI_KEY)}`,
+    );
+    if (!response.ok) return null;
+    const data = (await response.json()) as {
+      searches_per_month?: number;
+      this_month_usage?: number;
+      total_searches_left?: number;
+    };
+    if (data.searches_per_month == null || data.total_searches_left == null) return null;
+    return {
+      used: data.this_month_usage ?? data.searches_per_month - data.total_searches_left,
+      limit: data.searches_per_month,
+      left: data.total_searches_left,
+    };
+  } catch {
+    return null;
+  }
 }

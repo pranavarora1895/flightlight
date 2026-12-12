@@ -1,27 +1,28 @@
 # Flightlight
 
-Family flight price tracker on Cloudflare Workers. Tracks multi-leg routes (e.g. YYT → YYZ → DEL), stores price history, and emails alerts when fares fall in each member's budget.
+Family flight price tracker on Cloudflare Workers. Shows a departure by return date grid of round-trip fares (e.g. YYT to DEL), keeps price history, and emails alerts when fares hit each member's price.
 
 **Live app:** [flightlight.pranavarora.dev](https://flightlight.pranavarora.dev)
 
 ## Features
 
-- Per-user routes — origin and destination only (hubs picked automatically), plus max stops, alert range, and automatic checks on/off
-- Multi-leg pricing — international round-trip + domestic connections, optimized as a combined itinerary
-- Skyscanner-style dashboard with route visualization and Google Flights booking links
-- Invite-code signup for new users; returning users sign in with email only
-- Magic-link email login (Resend)
-- Daily cron with tiered search (free/paid Serpapi plans); manual **Run now** resets the schedule
-- Email alerts when total price falls within a user's min/max range
+- **Price grid dashboard**: departure dates as rows, return dates as columns, the cheapest round-trip fare in each cell, color-coded from cheap to expensive
+- Click any cell for its price history, live itinerary (airline, stops, path) and Google Flights links
+- Per-user trip: origin, destination, departure and return windows (up to 31 days each), min days away, stops each way
+- Optional split tickets via a hub (for YYT: YYZ or YUL), shown separately and flagged as self-transfer
+- Alerts: email when any fare is at or below your price, or when your best fare drops by a set percent
+- Family members on the same route share one grid, so their searches are only paid for once
+- Invite-code signup, magic-link login (Resend)
+- Daily cron; each user's checks run every N days; SerpApi searches are budgeted to last the month
 
 ## Stack
 
 | Component | Purpose |
 |-----------|---------|
-| Cloudflare Workers + Hono | HTTP API and UI |
-| D1 | Users, sessions, magic links, per-user route settings |
-| KV | 30-day price history, domestic cache, hub/return rotation state, run lock |
-| Serpapi Google Flights API | Live fare data |
+| Cloudflare Workers + Hono | HTTP API and server-rendered JSX UI (HTMX for the cell panel) |
+| D1 | Users, sessions, magic links, price grid history, fare details |
+| KV | Last check times, row/hub rotation, alert state, run lock, SerpApi usage cache |
+| SerpApi Google Flights Calendar + Flights | Grid prices and live itineraries |
 | Resend | Magic-link login + deal alert emails |
 | Cron (`0 14 * * *` UTC) | Daily wake-up; actual search runs only when the interval gate allows |
 
@@ -75,216 +76,72 @@ Production URL: **https://flightlight.pranavarora.dev**
 | `GET /` | Login page |
 | `POST /auth/login` | Request magic link |
 | `GET /auth/verify` | Complete sign-in |
-| `GET /dashboard` | Price history + trip settings |
-| `POST /settings` | Save route, max stops, and alert range |
-| `GET /run` | Manual price check (redirects back to dashboard) |
+| `GET /dashboard?view=direct\|best` | Price grid, settings, family schedule |
+| `GET /cell?dep=&ret=&mode=` | Fare details panel (HTMX partial) |
+| `POST /cell/verify` | Live Google Flights search for one cell (1 search) |
+| `POST /settings` | Save trip and alert settings |
+| `POST /run` | Check prices now for your route |
 | `GET /health` | Health check |
 
-## User settings
+## How searching works
 
-Each signed-in user configures their own trip on the dashboard:
+Flightlight uses SerpApi's [Google Flights Calendar](https://serpapi.com/google-flights-calendar-api) engine.
+One calendar search with `fixed_outbound_date=true` returns a round-trip price for **every return date** from one departure date, so one search fills a whole grid row.
 
-| Setting | Description |
-|---------|-------------|
-| **From / To** | 3-letter IATA airport codes (e.g. YYT, DEL). Connection hubs are chosen automatically. |
-| **Depart from / by** | Outbound window; the tracker samples 4–5 dates evenly across it each run. |
-| **Return from / by** | Return window; 3 dates are sampled and rotated one per run. |
-| **Min days away** | Trip buffer — return must be at least this many days after departure (default **28**). |
-| **Max stops (total trip)** | Layover limit across domestic + international legs combined (0–6; default 2). `0` = nonstop only. |
-| **Automatic price checks** | When enabled (default), your route is included in scheduled cron runs. Uncheck to pause cron for your account only. **Run now** still works. |
-| **Check every (days)** | How often automatic searches run for your route (default **3** days, minimum **2**). Cron wakes daily but only searches you when your interval has elapsed. |
-| **Min / max price** | Alert range in CAD |
+Each run, per route group:
 
-## Search algorithm
+1. **Grid rows**: one calendar search per departure date (up to 16). If the window has more days than the budget allows, rows are sampled and the sample rotates each run so every day gets refreshed.
+2. **Live details**: the 3 cheapest valid cells get a full `google_flights` search for airline, outbound stops, path and a booking link.
+3. **Split tickets** (optional): one-way calendars for origin to hub (day before) and hub to origin (day after), plus calendar rows from the hub. Cell price = both domestic fares + the hub round trip.
+4. **Alerts** for each user on the route, then old history (over 60 days) is pruned.
 
-Flightlight does **not** pick fares at random. Each run searches a fixed set of departure dates per user, respects your **max stops** setting across the whole trip, and saves the cheapest valid option per date.
+Stops are "each way", matching Google Flights filters: nonstop, up to 1, up to 2, or any.
 
-### Primary: door-to-door search
+### Search budget
 
-For each departure date, the tracker first searches **round-trip `{origin} ↔ {destination}`** with your full `max_stops` budget. Google Flights can return multi-stop itineraries on one ticket — e.g. **YYT → YYZ → ZRH → DEL** when you allow 4 stops.
+The app reads real usage from SerpApi's free `account.json` endpoint (falls back to a self-tracked counter). Remaining searches, minus a reserve of 10 for manual "Get live details" clicks, are spread across the automatic runs still expected this month. On the free plan (250/month) a single route checked every 3 days gets roughly 25 to 35 searches per run. With split tickets on, about 40% of the rows go to the split grid.
 
-The outbound airport chain is extracted from Serpapi flight segments and shown on the dashboard (`routePath`).
+### Airports
 
-### Fallback: split tickets via connection hubs
+`src/data/airports.json` holds every airport with an IATA code and scheduled service, about 4,000 of them, from [OurAirports](https://ourairports.com/data/), which is public domain. It's bundled with the Worker, so searching costs nothing and needs no API. The From and To fields search it by city, airport name, code or country. To refresh it, run `python scripts/build-airports.py`.
 
-If the direct search returns nothing (or a split fare is cheaper), the tracker tries **separate domestic + international legs** via auto-selected hubs (e.g. YYZ and YUL for YYT):
+### Guardrails
 
-```
-{origin} ──domestic──► {hub} ──international RT──► {destination}
-                ▲                              │
-                └──────── domestic return ───────┘
-```
+- **Hard SerpApi cap.** Every search goes through a budget set from the live SerpApi balance (`account.json`, which is free). A run can never send more searches than are left, and the last 10 are kept for live details. When fewer than 14 are left, price checks are blocked with a red banner; at 0, live details are blocked too.
+- **Automatic checks need an end date.** Pick the last day to check, at most 180 days ahead and no later than your last departure day. After that the cron skips you and the dashboard says checks ended.
+- **Manual check cooldown.** "Check prices now" works once every 6 hours per route.
 
-A combinatorial optimizer (`src/optimizer.ts`) tries up to 5 fares per Serpapi response and picks the cheapest combination within your stop budget.
+### Storage
 
-For each departure date, the **cheaper of direct vs split** is saved.
-
-Records are keyed:
-
-```
-{runDate}:{userId}:{origin}:{via}:{destination}:{depDate}:{retDate}
-```
-
-`via` is the middle airport(s) in the path (e.g. `YYZ-ZRH`), so different routings do not overwrite each other.
-
-### Search grid (what gets checked each run)
-
-| Dimension | Free tier | Paid tier |
-|-----------|-----------|-----------|
-| Departure dates | 4 samples from your depart window | 5 samples |
-| Return date | 1 per run, rotates across 3 samples from your return window | same |
-| Trip buffer | Per-user `trip_min_days` (default 28) | same |
-| Direct search | 1 RT call per departure date | same |
-| Split fallback hubs | Auto (e.g. YYZ + YUL for YYT→DEL); 1 per run on free tier (rotates) | all auto hubs each run |
-| Users | all active users | all active users |
-
-### Stop counting
-
-- **Direct ticket:** layovers on the full round-trip option (outbound + return segments).
-- **Split ticket:** sum of stops on international + domestic outbound + domestic return.
-- **User filter:** only itineraries where total stops ≤ `max_stops` are saved.
-- **Serpapi pre-filter:** for 3+ stops, the API is asked for “any” stops and results are filtered client-side.
-
-### Serpapi calls per departure date
-
-| Strategy | Calls |
-|----------|-------|
-| Direct | 1 round-trip `{origin} ↔ {destination}` |
-| Split (when `origin !== hub`) | 1 RT `{hub} ↔ {destination}` + 2 OW domestic legs |
-| Split (when `origin === hub`) | 1 RT only |
-
-Calls are spaced by **600 ms** (`API_DELAY_MS`) to avoid rate limits.
-
-### Domestic caching (free tier)
-
-On the free tier, domestic legs are cached in KV for **7 days** per route **and date**:
-
-```
-domestic:{from}:{to}:{date}
-```
-
-Paid tier always fetches live domestic fares (`alwaysLiveDomestic: true`).
-
-### Fallback estimates
-
-When Serpapi returns no domestic results, known CAD estimates are used (marked **est** on the dashboard):
-
-| Route | Fallback |
+| Store | Contents |
 |-------|----------|
-| YYT ↔ YYZ | $380 |
-| YYT ↔ YUL | $440 |
-| Other | $400 |
-
-Fallback legs are treated as 0 stops and `estimated: true`.
-
-### Scheduling and run lock
-
-| Mechanism | Behavior |
-|-----------|----------|
-| **Cron** | Fires daily at 14:00 UTC |
-| **Per-user interval** | Each user sets **check every N days** (min 2). Last check stored in `tracker:lastRunAt:{userId}` (KV). |
-| **Per-user pause** | Users with **Automatic price checks** off are skipped by cron; manual **Run now** still includes all active users. |
-| **Manual Run now** | Runs immediately for all active users and **resets** each user's `lastRunAt` when complete |
-| **Run lock** | `tracker:runLock` in KV prevents cron and manual runs from overlapping (15 min TTL) |
-
-Only **one** Cloudflare Worker (`flightlight`) should exist with this cron — duplicate workers mean duplicate schedules.
-
-### Serpapi monthly quota
-
-The app tracks Serpapi calls in KV (`serpapi:usage:YYYY-MM`):
-
-| Tier | Monthly limit |
-|------|----------------|
-| Free | 250 |
-| Paid | 1000 |
-
-When the limit is reached:
-
-- Scheduled and manual runs are **blocked** until the next calendar month
-- The dashboard shows a **popup** and an **API used / limit** badge
-- Usage is incremented after each successful Serpapi HTTP response
-
-**Note:** This is self-tracked by Flightlight. Serpapi’s own dashboard is the source of truth if the counts diverge.
-
-### State rotation (KV)
-
-| Key | Purpose |
-|-----|---------|
-| `tracker:lastRunAt` | ISO timestamp of last completed run |
-| `tracker:returnDateIndex:{userId}` | Cycles through each user's return samples each run |
-| `tracker:hubIndex:{userId}` | Cycles through a user's hubs on free tier |
-| `tracker:runLock` | Prevents concurrent runs |
-| `alerts:{userId}:{dealKey}` | 24 h dedup so the same deal is not emailed twice |
-
-### Alerts
-
-After each run, for each user:
-
-1. Filter saved deals where `alert_min ≤ totalPrice ≤ alert_max`
-2. Skip deals already alerted in the last 24 hours
-3. Send a Resend email with a deals table and booking links
-
-## Search tiers
-
-Set `SEARCH_TIER` in [wrangler.jsonc](wrangler.jsonc):
-
-| | Free (default) | Paid |
-|--|----------------|------|
-| Serpapi plan | ~250 searches/mo | ~1000 searches/mo ($25/mo) |
-| Departure dates | 4 | 5 |
-| Hubs per run | 1 (rotates) | all |
-| Run interval | every 48 h | every 48 h |
-| Domestic legs | cached 7 days | always live |
-| ~API calls per run per user | ~9 (1 hub × 4 dates × ~2 calls + intl) | ~20 |
-
-After upgrading Serpapi, set `"SEARCH_TIER": "paid"` and redeploy.
-
-### Trip dates (per user on dashboard)
-
-Each user sets on the dashboard:
-
-- **Depart from / Depart by** — outbound window (evenly sampled each run)
-- **Return from / Return by** — return window (3 samples, one per run rotated)
-- **Min days away** — buffer between departure and return (default 28)
-
-Defaults match the original YYT→DEL trip (Nov 18 – Dec 2 depart, Dec 30 – Jan 13 return).
-
-User-configurable date ranges on the dashboard are not implemented yet.
-
-## Limitations and future improvements
-
-| Limitation | Why | Possible improvement |
-|------------|-----|----------------------|
-| ±N day date flexibility around each sample | Would multiply searches | Single sampled date per window slot |
-| Free tier checks one hub per run | ~50% fewer API calls | Check all hubs every run (paid behavior) |
-| Separate tickets per leg | Serpapi/Google Flights models legs independently | Multi-city API if supported |
-| Up to 5 fares per API response | Balance optimality vs. combinatorics | Increase `OPTIONS_PER_SEARCH` |
-| No ±N day date flexibility | Would multiply searches | "Flexible dates" window per departure |
-| Greedy across grid cells | Each hub×date saved separately | Cross-cell "best trip" summary card |
+| D1 `price_points` | One row per grid cell per day checked (history for sparklines and change since last check) |
+| D1 `fare_details` | Latest live itinerary per cell |
+| KV | Per-user last check time, row and hub rotation, alert state, run lock, cached SerpApi usage |
 
 ## Project layout
 
 ```
 src/
-  index.ts      # Hono routes
-  tracker.ts    # Search orchestration, scheduling, KV writes
-  optimizer.ts  # Combinatorial itinerary optimizer
-  serpapi.ts    # Serpapi Google Flights client
-  db.ts         # D1 queries
-  auth.ts       # Magic link + session cookies
-  email.ts      # Resend alerts
-  html.ts       # Dashboard UI
-  constants.ts  # Dates, tiers, fallbacks
-  airports.ts   # IATA labels and validation
-migrations/     # D1 schema
+  index.tsx        # Hono routes
+  tracker.ts       # Run orchestration, search budget, alerts
+  serpapi.ts       # SerpApi calendar + flights client, account usage
+  routes.ts        # Route groups shared by family members
+  dates.ts         # Date windows, sampling, validation
+  db.ts            # D1 queries (users, auth, price grid)
+  schedule.ts      # Per-user check interval and next check time
+  quota.ts         # SerpApi usage status
+  email.ts         # Magic link + alert emails
+  views/           # Hono JSX views (layout, dashboard grid, cell panel)
+migrations/        # D1 schema
 ```
 
 ## Family onboarding
 
 1. Deploy the Worker and set secrets (`wrangler secret bulk .dev.vars`).
 2. Share the app URL and `INVITE_CODE` with family.
-3. Each person signs in with their email — alerts go to that address.
-4. Each person sets their route, max stops, and alert range on the dashboard.
+3. Each person signs in with their email; alerts go to that address.
+4. Each person sets their route, dates, stops and alert price on the dashboard.
 
 ## Logs
 
@@ -292,4 +149,8 @@ migrations/     # D1 schema
 npm run tail
 ```
 
-Serpapi calls log option counts and best price; the tracker logs combined itinerary totals and stop breakdowns.
+Each run logs the rows searched, prices saved, live detail checks, alerts and searches used.
+
+## Copyright
+
+© 2027 Pranav Arora ([pranavarora.dev](https://pranavarora.dev)). All rights reserved.

@@ -1,9 +1,3 @@
-import type { GlobalScheduleStatus } from "./schedule";
-
-export type SearchTier = "free" | "paid";
-
-export type Hub = string;
-
 export interface Env {
   PRICE_HISTORY: KVNamespace;
   DB: D1Database;
@@ -14,7 +8,8 @@ export interface Env {
   SESSION_SECRET: string;
   FROM_EMAIL: string;
   APP_URL: string;
-  SEARCH_TIER: string;
+  /** Optional: "resend" skips the Cloudflare send_email binding (useful in local dev). */
+  EMAIL_PROVIDER?: string;
 }
 
 export interface User {
@@ -22,9 +17,11 @@ export interface User {
   email: string;
   origin: string;
   destination: string;
-  hubs: string;
-  alert_min: number;
-  alert_max: number;
+  /** Alert when any valid fare is at or below this (CAD). */
+  alert_below: number;
+  /** Alert when the best fare drops by at least this percent since the last check. */
+  alert_drop_pct: number;
+  /** Max stops each way; 3 means any. */
   max_stops: number;
   depart_start: string;
   depart_end: string;
@@ -33,99 +30,69 @@ export interface User {
   trip_min_days: number;
   check_interval_days: number;
   auto_check: number;
+  /** Last day automatic checks run (inclusive). Required while auto_check is on. */
+  auto_check_until: string | null;
+  split_enabled: number;
   active: number;
   created_at: string;
 }
 
-export interface UserRoute {
+/** Fares are searched per route group so family members on the same route share searches. */
+export interface RouteGroup {
+  key: string;
   origin: string;
   destination: string;
+  maxStops: number;
   hubs: string[];
+  splitEnabled: boolean;
+  users: User[];
+  departStart: string;
+  departEnd: string;
+  returnStart: string;
+  returnEnd: string;
 }
 
-export interface KVRecord {
-  userId: string;
-  origin: string;
-  destination: string;
-  checkedAt: string;
-  hub: Hub;
+export type GridMode = "direct" | `split:${string}`;
+
+export interface SplitLegs {
+  hub: string;
+  outDate: string;
+  outPrice: number;
+  intlPrice: number;
+  inDate: string;
+  inPrice: number;
+}
+
+export interface PricePoint {
+  routeKey: string;
+  mode: GridMode;
   depDate: string;
   retDate: string;
-  intlPrice: number;
-  domesticPrice: number;
-  domesticEstimated: boolean;
-  totalPrice: number;
-  airline: string;
-  routePath?: string[];
-  totalStops?: number;
-  intlStops?: number;
-  domesticStops?: number;
-  intlBookingUrl?: string;
-  domesticOutboundBookingUrl?: string;
-  domesticReturnBookingUrl?: string;
-  kvKey?: string;
-}
-
-export interface Deal extends KVRecord {
-  dealKey: string;
-}
-
-export interface DomesticCacheEntry {
+  checkedOn: string;
   price: number;
+  legs?: SplitLegs;
+}
+
+export interface GridCell {
+  depDate: string;
+  retDate: string;
+  price: number;
+  previousPrice?: number;
+  checkedOn: string;
+  mode: GridMode;
+  legs?: SplitLegs;
+}
+
+export interface FareDetail {
+  routeKey: string;
+  depDate: string;
+  retDate: string;
   checkedAt: string;
-  estimated: boolean;
-}
-
-export interface SearchProfile {
-  tier: SearchTier;
-  departureDateCount: number;
-  hubsPerRun: "all" | "rotate";
-  runIntervalMs: number;
-  alwaysLiveDomestic: boolean;
-  domesticCacheMaxAgeMs: number;
-  estimatedSearchesPerRun: number;
-  label: string;
-}
-
-export interface SerpapiAirportRef {
-  id?: string;
-  name?: string;
-}
-
-export interface SerpapiFlightLeg {
-  airline?: string;
-  flight_number?: string;
-  departure_airport?: SerpapiAirportRef;
-  arrival_airport?: SerpapiAirportRef;
-}
-
-export interface SerpapiLayover {
-  duration?: number;
-  name?: string;
-  id?: string;
-}
-
-export interface SerpapiFlightOption {
-  price?: number;
-  flights?: SerpapiFlightLeg[];
-  layovers?: SerpapiLayover[];
-  airline?: string;
-  departure_token?: string;
-  booking_token?: string;
-}
-
-export interface SerpapiResponse {
-  search_metadata?: {
-    status?: string;
-    id?: string;
-    google_flights_url?: string;
-  };
-  error?: string;
-  price_insights?: {
-    lowest_price?: number;
-  };
-  best_flights?: SerpapiFlightOption[];
-  other_flights?: SerpapiFlightOption[];
+  price: number;
+  airline: string;
+  outboundStops: number;
+  routePath: string[];
+  bookingUrl: string;
 }
 
 export interface FlightSearchResult {
@@ -134,12 +101,37 @@ export interface FlightSearchResult {
   bookingUrl: string;
   stops: number;
   routePath: string[];
-  estimated?: boolean;
+}
+
+export interface CalendarPrice {
+  outbound_date: string;
+  return_date?: string;
+  price: number;
+}
+
+export interface SerpapiAirportRef {
+  id?: string;
+}
+
+export interface SerpapiFlightOption {
+  price?: number;
+  flights?: { airline?: string; departure_airport?: SerpapiAirportRef; arrival_airport?: SerpapiAirportRef }[];
+  layovers?: unknown[];
+  airline?: string;
+}
+
+export interface SerpapiResponse {
+  search_metadata?: { status?: string; google_flights_url?: string };
+  error?: string;
+  best_flights?: SerpapiFlightOption[];
+  other_flights?: SerpapiFlightOption[];
+  prices?: CalendarPrice[];
 }
 
 export interface RunOptions {
-  skipIntervalGate?: boolean;
   manual?: boolean;
+  /** Manual runs only search the requesting user's route. */
+  onlyUserId?: string;
 }
 
 export interface RunResult {
@@ -147,23 +139,6 @@ export interface RunResult {
   skipReason?: string;
   quotaExhausted?: boolean;
   log: string[];
-  deals: Deal[];
   searchCount: number;
   usersChecked: number;
-  tier: SearchTier;
-}
-
-export interface DashboardContext {
-  user: User;
-  records: KVRecord[];
-  lastRunAt: string | null;
-  nextRunEstimate: string | null;
-  globalSchedule: GlobalScheduleStatus;
-  tierLabel: string;
-  quotaUsed: number;
-  quotaLimit: number;
-  quotaExhausted: boolean;
-  showQuotaPopup: boolean;
-  message?: string;
-  error?: string;
 }

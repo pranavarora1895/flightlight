@@ -1,40 +1,33 @@
-import type { Hub, SearchProfile, SearchTier } from "./types";
-
-/** Default trip windows for new users (your original YYT→DEL dates). */
-export const DEFAULT_DEPART_START = "2026-11-18";
-export const DEFAULT_DEPART_END = "2026-12-02";
-export const DEFAULT_RETURN_START = "2026-12-30";
-export const DEFAULT_RETURN_END = "2027-01-13";
+/** Trip defaults for new users are relative to today so they are never in the past. */
+export const DEFAULT_DEPART_OFFSET_DAYS = 30;
+export const DEFAULT_DEPART_WINDOW_DAYS = 14;
 export const DEFAULT_TRIP_MIN_DAYS = 28;
+export const DEFAULT_RETURN_WINDOW_DAYS = 14;
 
-export const RETURN_DATE_SAMPLES = 3;
 export const MIN_TRIP_MIN_DAYS = 1;
 export const MAX_TRIP_MIN_DAYS = 90;
+/** Grid axes are one row/column per day, so windows are capped to keep the grid readable. */
+export const MAX_WINDOW_DAYS = 31;
 
-export const FREE_DEPARTURE_DATE_COUNT = 4;
-export const PAID_DEPARTURE_DATE_COUNT = 5;
-
-/** Known domestic leg estimates (CAD) when API returns nothing */
-export const DOMESTIC_FALLBACKS: Record<string, number> = {
-  "YYT-YYZ": 380,
-  "YYZ-YYT": 380,
-  "YYT-YUL": 440,
-  "YUL-YYT": 440,
-};
-
-export const KV_TTL_SECONDS = 2_592_000; // 30 days
-export const ALERT_DEDUP_TTL_SECONDS = 86_400; // 24 hours
-export const API_DELAY_MS = 600;
-/** Cheapest N fares considered per Serpapi response when combining legs */
+export const API_DELAY_MS = 400;
+/** Cheapest N fares parsed from a detail (google_flights) response */
 export const OPTIONS_PER_SEARCH = 5;
 
-export const ALERT_MIN_BOUND = 500;
-export const ALERT_MAX_BOUND = 10_000;
+export const ALERT_BELOW_MIN = 100;
+export const ALERT_BELOW_MAX = 20_000;
+export const DEFAULT_ALERT_BELOW = 2400;
+export const DEFAULT_ALERT_DROP_PCT = 10;
+export const MAX_ALERT_DROP_PCT = 50;
+/** Re-send an "under your price" alert for an unchanged best fare after this long */
+export const ALERT_REMIND_TTL_SECONDS = 7 * 86_400;
+
+/** Max stops each way. Google Flights only filters 0, 1, 2 or any; 3 means "any". */
 export const DEFAULT_MAX_STOPS = 2;
 export const MAX_STOPS_MIN = 0;
-export const MAX_STOPS_MAX = 6;
+export const MAX_STOPS_ANY = 3;
 
 /** Worker cron: daily automatic check window (see wrangler.jsonc triggers.crons). */
+export const CRON_EXPRESSION = "0 14 * * *";
 export const CRON_HOUR_UTC = 14;
 export const CRON_MINUTE_UTC = 0;
 
@@ -42,103 +35,64 @@ export const DEFAULT_CHECK_INTERVAL_DAYS = 3;
 export const MIN_CHECK_INTERVAL_DAYS = 2;
 export const MAX_CHECK_INTERVAL_DAYS = 30;
 
-/** Serpapi monthly search limits by app tier (self-tracked in KV) */
-export const SERPAPI_MONTHLY_LIMIT_FREE = 250;
-export const SERPAPI_MONTHLY_LIMIT_PAID = 1000;
+/** SerpApi search budget per route run. */
+export const MAX_GRID_ROWS = 16;
+export const MIN_GRID_ROWS = 4;
+export const DETAIL_CHECKS_PER_RUN = 3;
+export const MIN_SPLIT_ROWS = 3;
+/** Searches kept in reserve for manual "Get live details" clicks. */
+export const QUOTA_RESERVE = 10;
+/** Automatic checks can be scheduled at most this far ahead. */
+export const MAX_AUTO_CHECK_DAYS = 180;
+/** Minimum gap between manual "Check prices now" runs for the same route. */
+export const MANUAL_RUN_COOLDOWN_HOURS = 6;
+/** Self-tracked fallback when the SerpApi account endpoint is unreachable. */
+export const SERPAPI_FALLBACK_MONTHLY_LIMIT = 250;
 
-export function getSerpapiMonthlyLimit(tier: SearchTier): number {
-  return tier === "paid"
-    ? SERPAPI_MONTHLY_LIMIT_PAID
-    : SERPAPI_MONTHLY_LIMIT_FREE;
-}
+/** Price history kept in D1 */
+export const HISTORY_DAYS = 60;
+/** A grid cell older than this is shown faded */
+export const STALE_CELL_DAYS = 7;
 
 export const SESSION_COOKIE = "yyt_session";
 export const SESSION_DAYS = 30;
 export const MAGIC_LINK_MINUTES = 15;
-
-export function getDomesticFallback(from: string, to: string): number {
-  return DOMESTIC_FALLBACKS[`${from}-${to}`] ?? 400;
-}
-
-export function parseSearchTier(raw: string): SearchTier {
-  return raw === "paid" ? "paid" : "free";
-}
-
-export function getSearchProfile(tier: SearchTier): SearchProfile {
-  if (tier === "paid") {
-    return {
-      tier: "paid",
-      departureDateCount: PAID_DEPARTURE_DATE_COUNT,
-      hubsPerRun: "all",
-      runIntervalMs: 48 * 60 * 60 * 1000,
-      alwaysLiveDomestic: true,
-      domesticCacheMaxAgeMs: 0,
-      estimatedSearchesPerRun: 35,
-      label: "Paid · ~35 searches/run",
-    };
-  }
-
-  return {
-    tier: "free",
-    departureDateCount: FREE_DEPARTURE_DATE_COUNT,
-    hubsPerRun: "rotate",
-      runIntervalMs: 48 * 60 * 60 * 1000,
-    alwaysLiveDomestic: false,
-    domesticCacheMaxAgeMs: 7 * 24 * 60 * 60 * 1000,
-    estimatedSearchesPerRun: 16,
-    label: "Free · ~16 searches/run",
-  };
-}
+/** A device that completed an email sign-in can sign back in with one click for this long. */
+export const DEVICE_COOKIE = "fl_device";
+export const TRUSTED_DEVICE_DAYS = 90;
+/** Tutorial video shown in the help dialog. Empty hides the player. */
+export const HELP_VIDEO_URL = "https://www.youtube-nocookie.com/embed/6_9xjLr3xTE?rel=0";
 
 export function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 export function formatCad(amount: number): string {
-  return `$${amount.toLocaleString("en-CA")}`;
+  return `$${Math.round(amount).toLocaleString("en-CA")}`;
 }
 
 export function formatCadFull(amount: number): string {
   return `${formatCad(amount)} CAD`;
 }
 
-export function routeViaKey(routePath?: string[], hub?: string): string {
-  if (routePath && routePath.length > 2) {
-    const via = routePath.slice(1, -1).join("-");
-    if (via) return via;
-  }
-  return hub ?? "direct";
-}
-
-export function dealKey(record: {
-  userId: string;
-  origin: string;
-  hub: string;
-  destination: string;
-  depDate: string;
-  retDate: string;
-  routePath?: string[];
-}): string {
-  const via = routeViaKey(record.routePath, record.hub);
-  return `${record.userId}:${record.origin}:${via}:${record.destination}:${record.depDate}:${record.retDate}`;
-}
-
 export function todayUtc(): string {
   return new Date().toISOString().slice(0, 10);
 }
 
-export function isPriceRecordKey(key: string): boolean {
-  // runDate:userId:origin:hub:dest:depDate:retDate
-  return /^\d{4}-\d{2}-\d{2}:[^:]+:[A-Z]{3}:[A-Z]{3}:[A-Z]{3}:\d{4}-\d{2}-\d{2}:\d{4}-\d{2}-\d{2}$/.test(
-    key,
-  );
+export function stopsLabel(maxStops: number): string {
+  if (maxStops >= MAX_STOPS_ANY) return "Any stops";
+  if (maxStops === 0) return "Nonstop";
+  return `Up to ${maxStops} stop${maxStops === 1 ? "" : "s"}`;
 }
 
-/** @deprecated legacy keys without userId */
-export function isLegacyPriceRecordKey(key: string): boolean {
-  return /^\d{4}-\d{2}-\d{2}:[A-Z]{3}:\d{4}-\d{2}-\d{2}:\d{4}-\d{2}-\d{2}$/.test(
-    key,
-  );
+export function googleFlightsSearchUrl(
+  from: string,
+  to: string,
+  dep: string,
+  ret?: string,
+): string {
+  const q = ret
+    ? `Flights from ${from} to ${to} on ${dep} returning ${ret}`
+    : `Flights from ${from} to ${to} on ${dep}`;
+  return `https://www.google.com/travel/flights/search?q=${encodeURIComponent(q)}&curr=CAD`;
 }
-
-export type { Hub };

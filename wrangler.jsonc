@@ -1,7 +1,7 @@
 {
   "$schema": "./node_modules/wrangler/config-schema.json",
   "name": "flightlight",
-  "main": "src/index.ts",
+  "main": "src/index.tsx",
   "compatibility_date": "2026-06-01",
   "compatibility_flags": ["nodejs_compat"],
   "observability": {
@@ -9,8 +9,7 @@
   },
   "vars": {
     "FROM_EMAIL": "flights@pranavarora.dev",
-    "APP_URL": "https://flightlight.pranavarora.dev",
-    "SEARCH_TIER": "free"
+    "APP_URL": "https://flightlight.pranavarora.dev"
   },
   "routes": [
     {

@@ -1,7 +1,9 @@
 import {
+  DEVICE_COOKIE,
   MAGIC_LINK_MINUTES,
   SESSION_COOKIE,
   SESSION_DAYS,
+  TRUSTED_DEVICE_DAYS,
 } from "./constants";
 import {
   consumeMagicLink,
@@ -9,6 +11,7 @@ import {
   createSession,
   deleteSession,
   getUserByEmail,
+  getUserById,
   getUserBySessionToken,
   upsertUser,
 } from "./db";
@@ -172,4 +175,51 @@ export async function logout(env: Env, request: Request): Promise<void> {
   if (token) {
     await deleteSession(env.DB, token);
   }
+}
+
+// ---------- trusted devices ----------
+// After an email sign-in, the browser gets a signed device cookie. While it is
+// valid, "Continue as <email>" signs in with one click and no email.
+
+const deviceKey = (token: string) => `auth:device:${token}`;
+
+function buildCookie(name: string, value: string, maxAgeSeconds: number, secure: boolean): string {
+  const parts = [`${name}=${value}`, "Path=/", "HttpOnly", "SameSite=Lax", `Max-Age=${maxAgeSeconds}`];
+  if (secure) parts.push("Secure");
+  return parts.join("; ");
+}
+
+export async function createTrustedDevice(env: Env, userId: string, secure: boolean): Promise<string> {
+  const token = crypto.randomUUID();
+  await env.PRICE_HISTORY.put(deviceKey(token), userId, { expirationTtl: TRUSTED_DEVICE_DAYS * 86400 });
+  const signature = await hmacSign(env.SESSION_SECRET, `device:${token}`);
+  return buildCookie(DEVICE_COOKIE, `${token}.${signature}`, TRUSTED_DEVICE_DAYS * 86400, secure);
+}
+
+function readDeviceToken(request: Request): { token: string; signature: string } | null {
+  const raw = parseCookies(request.headers.get("Cookie"))[DEVICE_COOKIE];
+  if (!raw) return null;
+  const [token, signature] = raw.split(".");
+  return token && signature ? { token, signature } : null;
+}
+
+export async function getTrustedDeviceUser(env: Env, request: Request): Promise<User | null> {
+  if (!env.SESSION_SECRET) return null;
+  const cookie = readDeviceToken(request);
+  if (!cookie) return null;
+  try {
+    if (!(await verifySignature(env.SESSION_SECRET, `device:${cookie.token}`, cookie.signature))) return null;
+    const userId = await env.PRICE_HISTORY.get(deviceKey(cookie.token));
+    if (!userId) return null;
+    const user = await getUserById(env.DB, userId);
+    return user && user.active ? user : null;
+  } catch {
+    return null;
+  }
+}
+
+export async function forgetTrustedDevice(env: Env, request: Request, secure: boolean): Promise<string> {
+  const cookie = readDeviceToken(request);
+  if (cookie) await env.PRICE_HISTORY.delete(deviceKey(cookie.token));
+  return buildCookie(DEVICE_COOKIE, "", 0, secure);
 }
