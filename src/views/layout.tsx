@@ -50,6 +50,18 @@ button.danger, button.mini.danger { color: #ffb4ab; border-color: #6b2a24; }
 button.danger:hover, button.mini.danger:hover { background: #3a1714; color: #ffd3cd; }
 tr.inactive td { opacity: .5; }
 .admin-card { border-left: 4px solid var(--h4); }
+.run-btn { display: inline-flex; align-items: center; gap: 10px; }
+.go-arrows { width: 16px; height: 20px; flex: none; fill: none; stroke: #006b60; stroke-width: 2.8; stroke-linecap: square; stroke-linejoin: miter;
+  filter: drop-shadow(0 0 2px rgba(0,190,165,.75)); }
+.go-arrows path { animation: go-rise 1.3s ease-in-out infinite; }
+.go-arrows path:nth-child(2) { animation-delay: .18s; }
+.run-btn:hover .go-arrows path { animation-duration: .65s; }
+.run-btn:disabled .go-arrows { display: none; }
+@keyframes go-rise {
+  0%, 100% { opacity: .45; transform: translateY(2px); }
+  50% { opacity: 1; transform: translateY(-1px); }
+}
+@media (prefers-reduced-motion: reduce) { .go-arrows path { animation: none; opacity: 1; } }
 .site-footer { text-align: center; padding: 24px 16px 32px; font-family: 'JetBrains Mono', monospace; font-size: 11px; letter-spacing: 1.5px; text-transform: uppercase; color: var(--muted); }
 .site-footer a { color: var(--muted); text-decoration: none; border-bottom: 1px solid var(--border); }
 .site-footer a:hover { color: var(--accent); border-color: var(--accent); }

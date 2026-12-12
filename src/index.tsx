@@ -32,7 +32,7 @@ import { routeKeyFor } from "./routes";
 import { getFamilySchedule, getUserLastCheckAt, nextCheckAt, recordCronInvocation } from "./schedule";
 import { fetchFareDetail, getUserCells, gridModesFor, manualRunAvailableAt, runTracker } from "./tracker";
 import type { Env, GridMode, User } from "./types";
-import { AirportResults, CellPanel, DashboardPage, type GridView } from "./views/dashboard";
+import { AirportResults, CellPanel, DashboardPage, SplitOption, type GridView } from "./views/dashboard";
 import { LoginPage } from "./views/layout";
 
 type AppEnv = { Bindings: Env; Variables: { user: User } };
@@ -370,6 +370,12 @@ admin.post("/users/:id", async (c) => {
 authed.route("/admin", admin);
 
 // Type-ahead for the From and To fields; reads whichever field sent the request.
+authed.get("/airports/hubs", (c) => {
+  const origin = normalizeIata(c.req.query("origin") ?? "");
+  const destination = normalizeIata(c.req.query("destination") ?? "");
+  return c.html(<SplitOption origin={origin} destination={destination} checked={c.req.query("split_enabled") === "1"} />);
+});
+
 authed.get("/airports/search", (c) => {
   const q = c.req.query("q") ?? c.req.query("origin") ?? c.req.query("destination") ?? "";
   const field = c.req.query("origin") !== undefined ? "origin" : "destination";

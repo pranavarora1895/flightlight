@@ -206,7 +206,7 @@ export function AirportResults(props: { field: string; airports: Airport[] }) {
           role="option"
           class="ap-opt"
           onmousedown="event.preventDefault()"
-          onclick={`var i=document.getElementById('${props.field}');i.value=this.dataset.label;this.parentNode.innerHTML='';`}
+          onclick={`var i=document.getElementById('${props.field}');i.value=this.dataset.label;this.parentNode.innerHTML='';i.dispatchEvent(new Event('change',{bubbles:true}));`}
           data-label={`${a.city} (${a.code})`}
         >
           <span class="ap-code">{a.code}</span>
@@ -217,9 +217,35 @@ export function AirportResults(props: { field: string; airports: Airport[] }) {
   );
 }
 
+/** Split-ticket option; reloads itself when From or To changes so the hubs match the route. */
+export function SplitOption(props: { origin: string; destination: string; checked: boolean }) {
+  const hubs = resolveHubsForRoute(props.origin, props.destination);
+  return (
+    <div
+      id="split-option"
+      hx-get="/airports/hubs"
+      hx-include="#origin, #destination, [name=split_enabled]"
+      hx-trigger="change from:#origin, change from:#destination"
+      hx-swap="outerHTML"
+    >
+      <label class="check">
+        <input type="checkbox" name="split_enabled" value="1" checked={props.checked && hubs.length > 0} disabled={hubs.length === 0} />
+        <span>
+          Also price split tickets {hubs.length > 0 ? <>via <strong>{hubs.join(" or ")}</strong></> : "(no hub on the way for this route)"}
+          <div class="hint">
+            {hubs.length > 0
+              ? `Separate tickets: a domestic flight to ${hubs.join(" or ")} the day before, then the international round trip from there, then a domestic flight home the day after. `
+              : "Split tickets need a bigger airport in your country that's on the way; your From airport already is one, or none fits this route. "}
+            {hubs.length > 0 && "Can be cheaper, but missed connections are not protected and you re-check bags. Uses some of your monthly searches."}
+          </div>
+        </span>
+      </label>
+    </div>
+  );
+}
+
 function SettingsForm(props: { user: User }) {
   const u = props.user;
-  const hubs = resolveHubsForRoute(u.origin, u.destination).filter((h) => h !== u.origin);
   return (
     <details class="card" open={isTripInPast(userTripDates(u))}>
       <summary>Trip and alert settings</summary>
@@ -284,16 +310,7 @@ function SettingsForm(props: { user: User }) {
             <div class="hint">Required. Checks stop after this day, at most {MAX_AUTO_CHECK_DAYS} days ahead and no later than your last departure day.</div>
           </div>
         </div>
-        <label class="check">
-          <input type="checkbox" name="split_enabled" value="1" checked={u.split_enabled === 1} disabled={hubs.length === 0} />
-          <span>
-            Also price split tickets {hubs.length > 0 ? `via ${hubs.join(" or ")}` : "(not available for this route)"}
-            <div class="hint">
-              Separate tickets: a domestic flight to the hub the day before, then the international round trip, then a domestic flight home the day after.
-              Can be cheaper, but missed connections are not protected and you re-check bags. Uses some of your monthly searches.
-            </div>
-          </span>
-        </label>
+        <SplitOption origin={u.origin} destination={u.destination} checked={u.split_enabled === 1} />
         <div>
           <button type="submit" class="primary">Save settings</button>
         </div>
@@ -377,8 +394,14 @@ export function DashboardPage(props: DashboardProps) {
             </div>
           </div>
           <div class="actions">
-            <form method="post" action="/run" onsubmit="this.querySelector('button').disabled=true;this.querySelector('button').textContent='Checking prices, about a minute...'">
-              <button type="submit" class="primary" disabled={checkBlocked}>Check prices now</button>
+            <form method="post" action="/run" class="run-form" onsubmit="this.querySelector('button').disabled=true;this.querySelector('button').lastChild.textContent=' Checking prices, about a minute...'">
+              <button type="submit" class="primary run-btn" disabled={checkBlocked}>
+                <svg class="go-arrows" viewBox="0 0 16 20" aria-hidden="true">
+                  <path d="M3 9l5-5 5 5" />
+                  <path d="M3 16l5-5 5 5" />
+                </svg>
+                Check prices now
+              </button>
             </form>
             <form method="post" action="/auth/logout">
               <button type="submit" class="secondary">Sign out</button>

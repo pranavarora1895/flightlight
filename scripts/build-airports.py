@@ -1,6 +1,7 @@
 """Rebuilds src/data/airports.json from OurAirports (public domain, https://ourairports.com/data/).
 
-Keeps airports with an IATA code and scheduled passenger service. Run: python scripts/build-airports.py
+Keeps airports with an IATA code and scheduled passenger service.
+Row: [code, name, city, country, size (0 large, 1 medium, 2 small), lat, lon]. Run: python scripts/build-airports.py
 """
 import csv, io, json, os, urllib.request
 
@@ -20,7 +21,7 @@ for a in fetch("airports.csv"):
     code = (a["iata_code"] or "").strip().upper()
     if len(code) != 3 or not code.isalpha() or a["scheduled_service"] != "yes" or a["type"] not in rank:
         continue
-    rows.append([code, a["name"].strip(), (a["municipality"] or "").strip(), countries.get(a["iso_country"], a["iso_country"]), rank[a["type"]]])
+    rows.append([code, a["name"].strip(), (a["municipality"] or "").strip(), countries.get(a["iso_country"], a["iso_country"]), rank[a["type"]], round(float(a["latitude_deg"]), 2), round(float(a["longitude_deg"]), 2)])
 
 # One entry per code, preferring the bigger airport; then sort big airports first.
 best = {}

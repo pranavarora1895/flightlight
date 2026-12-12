@@ -30,11 +30,13 @@ export interface Airport {
   country: string;
   /** 0 large, 1 medium, 2 small */
   size: number;
+  lat: number;
+  lon: number;
 }
 
 /** Every airport with an IATA code and scheduled service (OurAirports, public domain). See scripts/build-airports.py. */
-export const AIRPORTS: Airport[] = (AIRPORT_ROWS as [string, string, string, string, number][]).map(
-  ([code, name, city, country, size]) => ({ code, name, city: city || name, country, size }),
+export const AIRPORTS: Airport[] = (AIRPORT_ROWS as [string, string, string, string, number, number, number][]).map(
+  ([code, name, city, country, size, lat, lon]) => ({ code, name, city: city || name, country, size, lat, lon }),
 );
 const BY_CODE = new Map(AIRPORTS.map((a) => [a.code, a]));
 /** Friendlier city names for the family's usual airports. */
@@ -123,24 +125,65 @@ export function formatHubList(hubs: string[]): string {
 export const DEFAULT_ORIGIN = "YYT";
 export const DEFAULT_DESTINATION = "DEL";
 
-/** Major airports where international flights typically depart (no domestic connection needed). */
-const MAJOR_INTL_HUBS = new Set(["YYZ", "YUL", "YVR", "YYC", "YOW", "YWG"]);
+/**
+ * Gateway airports with strong international service, by country (first = biggest).
+ * Split tickets fly the person to one of these on a separate domestic ticket.
+ * Countries not listed fall back to their large airports.
+ */
+const GATEWAYS: Record<string, string[]> = {
+  Canada: ["YYZ", "YUL", "YVR", "YYC", "YOW", "YEG"],
+  "United States": ["JFK", "EWR", "ORD", "ATL", "LAX", "SFO", "DFW", "IAH", "MIA", "SEA", "BOS", "IAD", "DEN", "MCO"],
+  India: ["DEL", "BOM", "BLR", "MAA", "HYD", "CCU", "COK", "AMD"],
+  "United Kingdom": ["LHR", "LGW", "MAN", "EDI", "BHX"],
+  Australia: ["SYD", "MEL", "BNE", "PER"],
+  Mexico: ["MEX", "CUN", "GDL"],
+  Brazil: ["GRU", "GIG", "BSB"],
+  Germany: ["FRA", "MUC", "BER", "DUS"],
+  France: ["CDG", "ORY", "NCE"],
+  Italy: ["FCO", "MXP"],
+  Spain: ["MAD", "BCN"],
+  China: ["PEK", "PVG", "CAN", "PKX"],
+  Japan: ["NRT", "HND", "KIX"],
+  Nigeria: ["LOS", "ABV"],
+  Pakistan: ["ISB", "LHE", "KHI"],
+  Philippines: ["MNL", "CEB"],
+};
 
-/** Default connection airports when origin is a smaller Canadian city. */
-const DEFAULT_CONNECTION_HUBS = ["YYZ", "YUL"];
+/** Most split-ticket hubs offered for one route. */
+const MAX_HUBS = 2;
+/** A hub may add at most this much distance to the trip (2 = twice as far as flying straight there). */
+const MAX_DETOUR = 2;
+
+function km(a: Airport, b: Airport): number {
+  const rad = Math.PI / 180;
+  const dLat = (b.lat - a.lat) * rad;
+  const dLon = (b.lon - a.lon) * rad;
+  const h = Math.sin(dLat / 2) ** 2 + Math.cos(a.lat * rad) * Math.cos(b.lat * rad) * Math.sin(dLon / 2) ** 2;
+  return 12742 * Math.asin(Math.sqrt(h));
+}
 
 /**
- * Pick connection hub(s) automatically from origin → destination.
- * Users only set from/to; the tracker tries sensible hub options behind the scenes.
+ * Pick split-ticket hubs for a route from where the person actually flies:
+ * gateways in the origin's country that sit roughly on the way to the destination,
+ * ranked by detour with a nudge toward bigger gateways. Empty when the origin is already a gateway (nothing to split)
+ * or no gateway is on the way.
  */
 export function resolveHubsForRoute(origin: string, destination: string): string[] {
-  const from = normalizeIata(origin);
-  const to = normalizeIata(destination);
-  if (from === to) return [];
+  const from = findAirport(normalizeIata(origin));
+  const to = findAirport(normalizeIata(destination));
+  if (!from || !to || from.code === to.code) return [];
 
-  if (MAJOR_INTL_HUBS.has(from)) {
-    return [from];
-  }
+  const gateways = GATEWAYS[from.country]
+    ?? AIRPORTS.filter((a) => a.country === from.country && a.size === 0).map((a) => a.code);
+  if (gateways.includes(from.code)) return [];
 
-  return [...DEFAULT_CONNECTION_HUBS];
+  const direct = km(from, to);
+  return gateways
+    .map((code) => findAirport(code))
+    .filter((h): h is Airport => !!h && h.code !== to.code)
+    .map((h, rank) => ({ code: h.code, detour: (km(from, h) + km(h, to)) / Math.max(direct, 1), rank }))
+    .filter((h) => h.detour <= MAX_DETOUR)
+    .sort((a, b) => a.detour + a.rank * 0.1 - (b.detour + b.rank * 0.1))
+    .slice(0, MAX_HUBS)
+    .map((h) => h.code);
 }
