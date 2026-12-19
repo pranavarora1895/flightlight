@@ -10,6 +10,10 @@ const STEPS: { title: string; body: string }[] = [
     body: "Open Trip and alert settings below the grid. Pick where you fly from and to, the range of days you could leave, the range you could come back, and the shortest trip you'd take.",
   },
   {
+    title: "Check prices now",
+    body: `Press the yellow Check prices now button (the one with the rising teal arrows) at the top right to search fares for your trip straight away. It takes about a minute and fills the grid. You can use it once every ${MANUAL_RUN_COOLDOWN_HOURS} hours; between times the arrows disappear and a note says when it's free again.`,
+  },
+  {
     title: "Read the price grid",
     body: "Each row is a departure day and each column is a return day. Green is cheap and red is expensive. ◆ marks fares at or below your alert price, and the outlined cell is the best fare. Striped cells are shorter than your minimum trip.",
   },
@@ -19,7 +23,7 @@ const STEPS: { title: string; body: string }[] = [
   },
   {
     title: "Split tickets (optional)",
-    body: "Turn on split tickets to also price a cheaper self-transfer via a hub like Toronto. Those cells show S·. They're separate tickets, so missed connections aren't protected.",
+    body: "Turn on split tickets to also price a cheaper self-transfer through a big airport on the way. Flightlight picks up to two hubs for your route (for St. John's that's usually Toronto or Montreal) and shows them next to the option. Those cells show S·. They're separate tickets, so missed connections aren't protected.",
   },
   {
     title: "Get alerts",
